@@ -1,0 +1,19 @@
+kubeconfig:
+  include:
+    - ~/.kube/config
+    - ~/.kube/*.yaml
+    - ~/.kube/*.yml
+    - ~/.kube/configs/*.yaml
+    - ~/.kube/configs/*.yml
+
+  exclude: []
+
+# Optional. Replace the empty mapping with the example below to group the picker.
+groups: {}
+# groups:
+#   production:
+#     description: Production clusters
+#     confirm: true
+#     contexts: ["prod-*", "production-*"]
+#   development:
+#     contexts: ["dev-*", "local-k3s"]
