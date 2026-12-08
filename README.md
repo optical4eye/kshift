@@ -1,36 +1,90 @@
 # kshift
 
-Use `kshift list` to see the available contexts and `kshift current` to see the current context and namespace. In the picker, an arrow marks the selected row and a green check marks the context active in the current kshift shell.
+**A terminal picker for Kubernetes contexts on macOS and Linux.**
 
-Run `kshift` or `kshift ctx` in a terminal to open the context picker. Press `/` to open search, use the arrow keys or Page Up and Page Down to navigate, and press Enter to switch. Press Esc to clear and close the search. While browsing, press `q` to quit or `?` for help.
+Browse your kubeconfigs, inspect a context, and open it in an isolated shell. Keep development and production open in separate terminals while using your usual `kubectl`, Helm, and authentication plugins.
 
-The picker reads certificate dates from local files and embedded kubeconfig data. It shows time remaining or time since expiration for the cluster CA, the OIDC CA, and the client certificate. For OIDC, it reads `idp-certificate-authority` and `idp-certificate-authority-data` from the auth provider or the `--certificate-authority` and `--certificate-authority-data` arguments of `kubectl oidc-login get-token`. Relative kubelogin arguments use the working directory. The warning starts at 30 days remaining. This is a local date check. Trust chains and revocation are outside its scope.
+![kshift terminal demo showing grouped contexts, search, a certificate warning, and a confirmed switch to production](docs/kshift.gif)
 
-Run `kshift ctx <name>` to start an isolated interactive shell. Inside the shell, the same command switches context. If several files define that name, use `kshift ctx <name> --source <path>` with a path from `kshift list`. The namespace comes from the selected kubeconfig context and is shown in the picker and `kshift current`. Exit the shell to remove its temporary kubeconfig.
+## What kshift does
+
+- **Isolates each shell.** Selecting a context opens a child shell with a temporary kubeconfig. Switching inside that shell updates the session in place. Exiting removes its temporary config.
+- **Keeps source kubeconfigs read-only.** Each file is an independent source. Contexts with the same name stay distinct, and cluster and user definitions are resolved within their source file.
+- **Lets you inspect contexts offline.** The picker shows the API server, namespace, authentication method, and expiry of the cluster CA, OIDC CA, and client certificate when available. It reads local files and embedded data without contacting clusters or running authentication plugins.
+- **Groups contexts and protects switches.** Use exact names or glob patterns to organise the picker. Require explicit confirmation for groups such as production.
+
+## Installation
+
+The [GitHub Releases](https://github.com/optical4eye/kshift/releases) page is where published builds are available. The release workflow builds `.tar.gz` archives for macOS and Linux on ARM64 and x86_64, plus `.deb` and `.rpm` for both Linux architectures. `SHA256SUMS` contains the checksums. Linux binaries target glibc.
+
+If you use an archive, extract it and place the `kshift` binary in a directory on your `PATH`.
+
+### Homebrew (coming soon)
+
+Once the formula is published in the [`optical4eye/kshift` tap](https://github.com/optical4eye/homebrew-kshift), install it with the following commands.
+
+```sh
+brew tap optical4eye/kshift
+brew install optical4eye/kshift/kshift
+```
+
+## Quick start
+
+Run `kshift` to open the picker. Use the arrow keys or Page Up and Page Down to move, `/` to search, and Enter to switch. A blue cursor marks the selected row, and a green check marks the active context. Press Esc to clear and close search, `?` for help, or `q` to quit the picker.
+
+| Command | What it does |
+| --- | --- |
+| `kshift` or `kshift ctx` | Opens the interactive context picker |
+| `kshift list` | Lists available contexts and their source files |
+| `kshift ctx development` | Opens or switches to the named context |
+| `kshift ctx development --source /path/to/config.yaml` | Selects a named context from a specific source file |
+| `kshift current` | Prints the context and namespace of the active kshift shell |
+
+The namespace comes from the selected kubeconfig context. Run `exit` or press Ctrl+D to leave the isolated shell.
 
 ## Configuration
 
-kshift discovers source files from [`~/.config/kshift/kshift.yaml`](kshift.yaml) using `kubeconfig.include` and `kubeconfig.exclude`. Set `KSHIFT_CONFIG` to use another YAML file, for example `KSHIFT_CONFIG="$HOME/configs/work.yaml" kshift list`. Relative config paths resolve from the working directory. Paths starting with `~/` resolve from home. An explicit config path must point to a readable file.
+The default configuration file is `~/.config/kshift/kshift.yaml`. The app works without it and looks for `~/.kube/config` and YAML files directly under `~/.kube/` and `~/.kube/configs/`. See the [example configuration](kshift.yaml) for all settings.
 
-The built-in include list covers `~/.kube/config` and YAML files directly under `~/.kube/` and `~/.kube/configs/`. An explicit `include: []` disables discovery. Copy the example to the configuration directory to customise it.
+```yaml
+kubeconfig:
+  include:
+    - ~/.kube/config
+    - ~/.kube/configs
+  exclude:
+    - ~/.kube/configs/legacy.yaml
 
-Includes can be files, directories, or glob patterns. A directory includes its immediate YAML files and a file named `config`. Glob patterns support `*`, `?`, character ranges, and `**` for recursion. Patterns starting with `~/` resolve from home. Other relative include and exclude patterns resolve from the directory containing the settings file. kshift reads matches in pattern order, sorts within each pattern, skips duplicates, and filters exclusions before opening kubeconfigs. Wildcard traversal skips symlinked directories.
+groups:
+  production:
+    contexts: ["production", "prod-*"]
+    confirm: true
+  development:
+    contexts: ["dev-*", "local-*"]
+```
 
-kshift treats each discovered kubeconfig as an independent, read-only source. Context identity is its source path and name. Each referenced cluster and user must be defined in that same file. The temporary kubeconfig contains one selected context and its dependencies. Relative certificate, key and token file paths are resolved from the source directory.
+Include and exclude entries accept paths and glob patterns. A directory include reads its immediate YAML files and a file named `config`. Use `**` for recursive patterns. Paths starting with `~/` resolve from home, and other relative patterns resolve from the settings file's directory. An explicit `include: []` disables discovery.
 
-`KUBECONFIG` is set in the child shell for Kubernetes commands. Active sessions read their source paths and selected context identity from `session.lock`. Outside a session, `kshift current` exits with an error and leaves stdout empty.
+Set `KSHIFT_CONFIG` to use a different file. Relative configuration paths resolve from your working directory.
 
-### Optional context groups
+```sh
+KSHIFT_CONFIG="$HOME/configs/work.yaml" kshift list
+```
 
-Add a top-level `groups` mapping to `kshift.yaml` to organise the picker. Omit it or use `groups: {}` for the flat list. kshift displays groups in declaration order. Each group needs a `contexts` list of exact names or case-sensitive glob patterns such as `prod-*`. Patterns match the full context name. The optional `description` is for notes in the file.
+### Context groups
 
-Unmatched contexts appear under **Other**, and empty groups are hidden. A context can appear in several groups, once per group. Same-name contexts from different sources remain separate and both count toward group and search totals. Press Space on a group heading to collapse or expand it. Search temporarily expands all matching groups and restores their previous state when the query is cleared.
+Groups are optional and appear in declaration order. Empty groups are hidden, and unmatched contexts appear under **Other**. A context can belong to several groups. Press Space on a group heading to collapse or expand it. Search temporarily expands matching groups and restores their previous state when you clear it.
 
-With `confirm: true`, switching to any context in that group requires pressing `y`. Press `n` or Esc to cancel. This also applies to `kshift ctx <name>` and to contexts selected from another group. A protected switch requires an interactive terminal.
+If any matching group sets `confirm: true`, switching requires `y` in an interactive terminal. Press `n` or Esc to cancel. This also applies when switching directly with `kshift ctx <name>`.
+
+### How sessions work
+
+kshift sets `KUBECONFIG` in the child shell, pointing it at a private temporary file with the selected context and its referenced cluster and user. Relative certificate, key, and token paths are resolved from the source file. Discovery uses only the configured include and exclude entries or the built-in defaults.
+
+The certificate panel checks expiry dates locally for file-based and embedded certificates. OIDC CA checks support the kubeconfig auth provider and the CA flags of `kubectl oidc-login get-token`. Relative kubelogin arguments resolve from the working directory. The panel warns at 30 days remaining. Trust chains and revocation are outside its scope.
 
 ## Shell completion
 
-Add the command for your shell to its startup file to complete kshift commands and flags.
+Add the line for your shell to its startup file to complete kshift commands and flags.
 
 | Shell | Startup file | Command |
 | --- | --- | --- |
@@ -40,31 +94,20 @@ Add the command for your shell to its startup file to complete kshift commands a
 
 ## Development
 
-Run formatting, Clippy, and offline unit and integration tests in Docker with Rust 1.100.1. The tests use local kubeconfig fixtures and isolated temporary directories.
+Docker runs the formatter check, Clippy, and offline tests with Rust 1.100.1. Tests use synthetic kubeconfigs and isolated temporary directories.
 
 ```sh
-make test
+make test       # Check formatting, lint, and run tests
+make build      # Write the Linux release binary to target/docker/kshift
+make lockfile   # Regenerate Cargo.lock
 ```
 
-To generate `Cargo.lock` in Docker:
+CI runs on pull requests and pushes to `main`. To publish a release, push a `vX.Y.Z` tag that matches the version in `Cargo.toml`. Linux release builds use Docker and macOS release builds run on macOS.
 
-```sh
-make lockfile
-```
+## Acknowledgements
 
-To build the Linux release binary at `target/docker/kshift`:
-
-```sh
-make build
-```
-
-## Releases
-
-GitHub Actions runs the Docker checks on pull requests and pushes to `main`.
-To publish a release, tag a commit as `vX.Y.Z` using the version in `Cargo.toml`, then push the tag to GitHub.
-The release contains `.tar.gz` archives for macOS and Linux on x86_64 and ARM64, plus `.deb` and `.rpm` packages for both Linux architectures and a `SHA256SUMS` file.
-The Linux builds use Debian Bookworm and target glibc. The macOS builds use native runners.
+kshift was inspired by [kubie](https://github.com/kubie-org/kubie), especially its approach to keeping Kubernetes contexts independent across shell sessions.
 
 ## License
 
-kshift is licensed under the [MIT License](LICENSE).
+[MIT](LICENSE)
