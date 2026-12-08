@@ -270,4 +270,38 @@ mod tests {
             Status::Unknown
         );
     }
+
+    #[test]
+    fn ca_bundle_reports_the_earliest_usable_expiration_in_both_orders() {
+        let soon = Status::ExpiresSoon(SECONDS_PER_DAY);
+        let later = Status::ExpiresSoon(2 * SECONDS_PER_DAY);
+        let valid = Status::Valid(40 * SECONDS_PER_DAY);
+        let expired = Status::Expired(SECONDS_PER_DAY);
+        for (first, second, expected) in [
+            (valid, soon, soon),
+            (later, soon, soon),
+            (expired, valid, valid),
+            (Status::NotYetValid, expired, Status::NotYetValid),
+            (expired, Status::Expired(2 * SECONDS_PER_DAY), expired),
+        ] {
+            assert_eq!(first.for_bundle(second), expected);
+            assert_eq!(second.for_bundle(first), expected);
+        }
+    }
+
+    #[test]
+    fn client_certificate_reads_the_leaf_while_ca_inspection_checks_the_entire_bundle() {
+        let malformed = b"\n-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n";
+        let bundle = [PEM, malformed].concat();
+        let now = EXPIRES - DAY;
+        assert_eq!(
+            inspect_bytes(&bundle, now, Certificates::Leaf),
+            Some(Status::ExpiresSoon(SECONDS_PER_DAY))
+        );
+        assert_eq!(inspect_bytes(&bundle, now, Certificates::Bundle), None);
+
+        let mut der = Pem::iter_from_buffer(PEM).next().unwrap().unwrap().contents;
+        der.extend_from_slice(b"trailing data");
+        assert_eq!(inspect_bytes(&der, now, Certificates::Leaf), None);
+    }
 }

@@ -355,3 +355,96 @@ fn start_session(
     cleanup?;
     Ok(Some(status))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    fn fixture_session() -> (tempfile::TempDir, Session) {
+        let temporary = tempfile::tempdir().unwrap();
+        let directory = open_directory(temporary.path()).unwrap();
+        let guard = create_file(&directory, GUARD).unwrap();
+        let sources = env::join_paths(["tests/fixtures/a.yaml", "tests/fixtures/b.yaml"]).unwrap();
+        let config =
+            Sources::for_source(&sources, Some(Path::new("tests/fixtures/a.yaml"))).unwrap();
+        let id = config.identify("dev").unwrap();
+        write_selection(&directory, sources, &id, &config.select(&id).unwrap(), None).unwrap();
+        (temporary, Session { directory, guard })
+    }
+
+    #[test]
+    fn interrupted_switch_uses_the_previous_identity_until_the_config_is_replaced() {
+        let (temporary, session) = fixture_session();
+        let (previous, previous_namespace, sources) = session.active().unwrap();
+        let old_identity = session.state().unwrap().selected;
+        let config = Sources::load(&sources).unwrap();
+        let next = config.identify("staging").unwrap();
+        let current_path = temporary.path().join(CONFIG);
+        let previous_path = temporary.path().join("previous.yaml");
+        let pending_path = temporary.path().join("pending.yaml");
+
+        fs::rename(&current_path, &previous_path).unwrap();
+        write_selection(
+            &session.directory,
+            sources.clone(),
+            &next,
+            &config.select(&next).unwrap(),
+            Some(old_identity),
+        )
+        .unwrap();
+        fs::rename(&current_path, &pending_path).unwrap();
+        fs::rename(&previous_path, &current_path).unwrap();
+
+        assert_eq!(session.state().unwrap().selected.context(), next);
+        assert_eq!(
+            session.active().unwrap(),
+            (previous, previous_namespace, sources.clone())
+        );
+
+        fs::rename(pending_path, current_path).unwrap();
+        assert_eq!(
+            session.active().unwrap(),
+            (next, "monitoring".into(), sources)
+        );
+    }
+
+    #[test]
+    fn active_rejects_a_config_with_matching_inode_but_different_context() {
+        let (temporary, session) = fixture_session();
+        let config_path = temporary.path().join(CONFIG);
+        let (_, _, sources) = session.active().unwrap();
+        let config = Sources::load(&sources).unwrap();
+        let next = config.identify("staging").unwrap();
+        let next_config = config.select(&next).unwrap();
+        let mut existing = File::create(&config_path).unwrap();
+        serde_saphyr::to_io_writer(&mut existing, &next_config).unwrap();
+
+        assert_eq!(
+            session.active().unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn active_rejects_stale_inodes_and_corrupt_session_locks() {
+        let (temporary, session) = fixture_session();
+        let config_path = temporary.path().join(CONFIG);
+        let old_path = temporary.path().join("original.yaml");
+        fs::rename(&config_path, &old_path).unwrap();
+        fs::copy(&old_path, &config_path).unwrap();
+        assert_eq!(
+            session.active().unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+        fs::rename(old_path, config_path).unwrap();
+        assert_eq!(session.active().unwrap().0.name, "dev");
+
+        fs::write(temporary.path().join(LOCK), b"[invalid").unwrap();
+        assert_eq!(
+            session.active().unwrap_err().kind(),
+            ErrorKind::PermissionDenied
+        );
+    }
+}

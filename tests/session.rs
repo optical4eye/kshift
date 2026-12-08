@@ -256,6 +256,8 @@ fn start_shell(
 fn groups_require_confirmation_from_the_picker_and_direct_cli() {
     use std::io::{BufReader, Read, Write};
 
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let originals = source_snapshot(root);
     let home = test_home();
     settings(home.path());
     let mut settings_file = fs::OpenOptions::new()
@@ -280,13 +282,17 @@ fn groups_require_confirmation_from_the_picker_and_direct_cli() {
         r#"set -e
 stty cols 100 rows 24
 cp "$KUBECONFIG" "$HOME/before"
+cp "$KSHIFT_SESSION/session.lock" "$HOME/lock-before"
 if "$KSHIFT_BIN" ctx staging </dev/null; then exit 31; fi
 cmp "$HOME/before" "$KUBECONFIG"
+cmp "$HOME/lock-before" "$KSHIFT_SESSION/session.lock"
 "$KSHIFT_BIN" ctx
 cmp "$HOME/before" "$KUBECONFIG"
+cmp "$HOME/lock-before" "$KSHIFT_SESSION/session.lock"
 printf 'PICKER_CANCELLED\n'
 "$KSHIFT_BIN" ctx staging
 cmp "$HOME/before" "$KUBECONFIG"
+cmp "$HOME/lock-before" "$KSHIFT_SESSION/session.lock"
 printf 'CLI_CANCELLED\n'
 "$KSHIFT_BIN" ctx staging
 test "$("$KSHIFT_BIN" current)" = $'staging\tmonitoring'
@@ -343,9 +349,11 @@ exit
     assert!(prompt.contains("Protected group: a-protected"));
     stdin.write_all(b"\rnq").unwrap();
     read_until("PICKER_CANCELLED");
+    assert_eq!(source_snapshot(root), originals);
     read_until("Cancel");
     stdin.write_all(b"\x1b").unwrap();
     read_until("CLI_CANCELLED");
+    assert_eq!(source_snapshot(root), originals);
     read_until("Cancel");
     stdin.write_all(b"y").unwrap();
     read_until(" Quit");
@@ -356,6 +364,7 @@ exit
 
     let output = child.wait_with_output().unwrap();
     assert!(output.status.success());
+    assert_eq!(source_snapshot(root), originals);
     assert!(!fs::read_dir(home.path()).unwrap().any(|entry| {
         entry
             .unwrap()
@@ -640,6 +649,8 @@ cmp source-baseline source-after
 if "$KSHIFT_BIN" ctx missing; then exit 90; fi
 if "$KSHIFT_BIN" ctx dev </dev/null; then exit 95; fi
 test "$("$KSHIFT_BIN" current)" = $'dev\tdefault'
+snapshot_sources > source-after
+cmp source-baseline source-after
 "$KSHIFT_BIN" ctx dev --source "$TEST_SOURCE_DIR/b.yaml" </dev/null
 grep -q '127.0.0.1:26443' "$KUBECONFIG"
 ! grep -q '127.0.0.1:16443' "$KUBECONFIG"
@@ -690,4 +701,59 @@ exit
             root.join(FIXTURES[1]).display()
         )
     );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn concurrent_switches_keep_one_session_consistent() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let originals = source_snapshot(root);
+    let home = test_home();
+    let sessions = home.path().join("sessions");
+    fs::create_dir(&sessions).unwrap();
+    fs::write(
+        home.path().join(".bashrc"),
+        r#"set -e
+original_path=$KUBECONFIG
+(
+    for ((attempt=0; attempt<12; attempt++)); do
+        "$KSHIFT_BIN" ctx staging </dev/null
+    done
+) &
+staging_writer=$!
+(
+    for ((attempt=0; attempt<12; attempt++)); do
+        "$KSHIFT_BIN" ctx dev --source "$TEST_SOURCE_DIR/a.yaml" </dev/null
+    done
+) &
+dev_writer=$!
+for ((attempt=0; attempt<32; attempt++)); do
+    current=$("$KSHIFT_BIN" current)
+    case "$current" in
+        $'dev\tdefault'|$'staging\tmonitoring') ;;
+        *) printf 'Unexpected active context: %s\n' "$current"; exit 91 ;;
+    esac
+done
+wait "$staging_writer"
+wait "$dev_writer"
+test "$KUBECONFIG" = "$original_path"
+test "$(ls -A "$KSHIFT_SESSION")" = $'kubeconfig.yaml\nsession.guard\nsession.lock'
+"$KSHIFT_BIN" ctx staging </dev/null
+test "$("$KSHIFT_BIN" current)" = $'staging\tmonitoring'
+exit
+"#,
+    )
+    .unwrap();
+
+    let output = start_shell("/bin/bash", "dev", home.path(), &sessions)
+        .wait_with_output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(fs::read_dir(sessions).unwrap().next().is_none());
+    assert_eq!(source_snapshot(root), originals);
 }

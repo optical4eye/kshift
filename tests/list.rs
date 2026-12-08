@@ -79,14 +79,22 @@ fn configured_settings_path_overrides_the_default() {
 fn completions_work_without_a_configuration() {
     let home = home();
     for (shell, check) in [
-        ("bash", r#"source "$SCRIPT" && complete -p kshift"#),
+        (
+            "bash",
+            r#"source "$SCRIPT" &&
+               COMP_WORDS=(kshift ctx development --so) &&
+               COMP_CWORD=3 &&
+               _kshift kshift --so development &&
+               [[ "${COMPREPLY[*]}" == --source ]]"#,
+        ),
         (
             "zsh",
             r#"autoload -Uz compinit && compinit -D && source "$SCRIPT" && [[ ${_comps[kshift]} == _kshift ]]"#,
         ),
         (
             "fish",
-            r#"source "$SCRIPT"; and string match -q 'ctx*' (complete -C 'kshift c')"#,
+            r#"source "$SCRIPT"; and string match -q 'ctx*' (complete -C 'kshift c');
+               and string match -q -- '--source*' (complete -C 'kshift ctx development --so')"#,
         ),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_kshift"))
@@ -113,6 +121,132 @@ fn completions_work_without_a_configuration() {
             .unwrap();
         assert!(checked.status.success(), "{shell}: {:?}", checked);
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn zsh_tab_completes_the_command_in_a_terminal() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    let home = home();
+    let script_path = home.path().join("_kshift");
+    let output = Command::new(env!("CARGO_BIN_EXE_kshift"))
+        .args(["completion", "zsh"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    fs::write(&script_path, output.stdout).unwrap();
+
+    let mut child = Command::new("timeout")
+        .args(["15", "script", "-qefc", "exec zsh -fi", "/dev/null"])
+        .env("HOME", home.path())
+        .env("ZDOTDIR", home.path())
+        .env("SHELL", "/bin/sh")
+        .env("TERM", "xterm-256color")
+        .env("NO_COLOR", "1")
+        .env_remove("CLICOLOR_FORCE")
+        .env("KSHIFT_BIN", env!("CARGO_BIN_EXE_kshift"))
+        .env("SCRIPT", script_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    input
+        .write_all(
+            b"autoload -Uz compinit; compinit -D; source \"$SCRIPT\"; \
+              kshift() { \"$KSHIFT_BIN\" \"$@\"; }; bindkey -e; printf '%s%s\\n' COMPLETION _READY\r",
+        )
+        .unwrap();
+    let mut transcript = String::new();
+    while !transcript.contains("COMPLETION_READY") {
+        assert_ne!(
+            output.read_line(&mut transcript).unwrap(),
+            0,
+            "{transcript}"
+        );
+    }
+    input.write_all(b"kshift compl\t--help\r").unwrap();
+    while !transcript.contains("Usage: kshift completion <SHELL>") {
+        assert_ne!(
+            output.read_line(&mut transcript).unwrap(),
+            0,
+            "{transcript}"
+        );
+    }
+    input.write_all(b"exit\r").unwrap();
+    drop(input);
+    assert!(child.wait().unwrap().success(), "{transcript}");
+}
+
+#[test]
+fn list_rejects_duplicate_definitions_and_multiple_documents_in_one_file() {
+    let home = home();
+    let config_dir = home.path().join(".config/kshift");
+    let source = config_dir.join("source.yaml");
+    fs::write(
+        config_dir.join("kshift.yaml"),
+        "kubeconfig: {include: [source.yaml]}\n",
+    )
+    .unwrap();
+
+    for (yaml, expected) in [
+        (
+            "contexts: [{name: dup}, {name: dup}]\n",
+            "duplicate context",
+        ),
+        (
+            "clusters: [{name: dup}, {name: dup}]\n",
+            "duplicate cluster",
+        ),
+        ("users: [{name: dup}, {name: dup}]\n", "duplicate user"),
+        (
+            "contexts: []\n---\nclusters: []\n",
+            "expected one YAML document",
+        ),
+    ] {
+        fs::write(&source, yaml).unwrap();
+        let output = list(home.path()).output().unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert!(
+            error.contains(expected) && error.contains("source.yaml"),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(&source).unwrap(), yaml);
+    }
+}
+
+#[test]
+fn malformed_yaml_diagnostics_omit_input_values() {
+    let home = home();
+    let config_dir = home.path().join(".config/kshift");
+    let settings = config_dir.join("kshift.yaml");
+    let source = config_dir.join("source.yaml");
+    const MARKER: &str = "synthetic-credential-marker";
+    fs::write(&settings, format!("groups: [{MARKER},\n")).unwrap();
+    let output = list(home.path()).output().unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(
+        error.contains("invalid YAML or settings") && !error.contains(MARKER),
+        "{error}"
+    );
+
+    fs::write(&settings, "kubeconfig: {include: [source.yaml]}\n").unwrap();
+    fs::write(&source, format!("users: [{{token: {MARKER}}},\n")).unwrap();
+    let output = list(home.path()).output().unwrap();
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    assert!(
+        error.contains("invalid kubeconfig") && !error.contains(MARKER),
+        "{error}"
+    );
 }
 
 #[test]
@@ -252,6 +386,7 @@ fn yaml_defaults_empty_includes_and_errors_are_distinct() {
         "other: []",
         "kubeconfig: {include: ['[broken.yaml']}",
         "groups: {production: {confirm: true}}",
+        "groups: {production: {contexts: ['prod-*'], confirm: 'true'}}",
         "groups: {production: {contexts: ['[broken']}}",
     ] {
         fs::write(&conf, settings).unwrap();

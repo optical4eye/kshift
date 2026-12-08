@@ -19,9 +19,7 @@ The [GitHub Releases](https://github.com/optical4eye/kshift/releases) page is wh
 
 If you use an archive, extract it and place the `kshift` binary in a directory on your `PATH`.
 
-### Homebrew (coming soon)
-
-Once the formula is published in the [`optical4eye/kshift` tap](https://github.com/optical4eye/homebrew-kshift), install it with the following commands.
+### Homebrew
 
 ```sh
 brew tap optical4eye/kshift

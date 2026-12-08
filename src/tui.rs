@@ -1551,6 +1551,88 @@ mod tests {
     }
 
     #[test]
+    fn picker_clips_long_unicode_fields_and_only_displays_the_server_origin() {
+        let runtime = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/.runtime");
+        std::fs::create_dir_all(&runtime).unwrap();
+        let home = tempfile::tempdir_in(runtime).unwrap();
+        let source = home.path().join("kubeconfig.yaml");
+        let query = "監視".repeat(80);
+        std::fs::write(
+            &source,
+            format!(
+                r#"
+clusters:
+  - name: demo
+    cluster:
+      server: https://fixture-user:fixture-password@example.test:6443/path?token=fixture-query
+contexts:
+  - name: "{query}"
+    context: {{cluster: demo, namespace: "{query}", user: demo}}
+users:
+  - name: demo
+    user: {{token: fixture-bearer}}
+"#
+            ),
+        )
+        .unwrap();
+        let config = Sources::load(source.as_os_str()).unwrap();
+        let contexts = config.contexts();
+        let picker = Picker {
+            contexts: &contexts,
+            config: &config,
+            active: None,
+            isolated: false,
+            cluster_count: 1,
+        };
+        let matches: Vec<_> = contexts.iter().collect();
+        let results = Results::new(&matches, &[], &HashSet::new(), true);
+        let mut list = ListState::default().with_selected(Some(0));
+        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        for width in [100, 54, 28, 100] {
+            terminal.backend_mut().resize(width, 24);
+            terminal.autoresize().unwrap();
+            let frame = terminal
+                .draw(|frame| {
+                    draw(
+                        frame,
+                        &picker,
+                        &query,
+                        &results,
+                        &mut list,
+                        Mode::Search,
+                        [Status::NotConfigured; 3],
+                    );
+                })
+                .unwrap();
+            assert_eq!(list.selected(), Some(0));
+            let [left, details] = panel_areas(Rect::new(2, 3, width - 4, 16));
+            for panel in [left, details] {
+                assert_eq!(
+                    frame
+                        .buffer
+                        .cell((panel.right() - 1, panel.bottom() - 1))
+                        .unwrap()
+                        .symbol(),
+                    "╯"
+                );
+            }
+            let rendered: String = frame
+                .buffer
+                .content()
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect();
+            for value in ["fixture-password", "fixture-query", "fixture-bearer"] {
+                assert!(!rendered.contains(value));
+            }
+            if width == 100 {
+                assert!(rendered.contains("https://example.test:6443"));
+                assert!(rendered.contains("Bearer token"));
+            }
+        }
+    }
+
+    #[test]
     fn resizing_preserves_search_focus_and_selection() {
         let sources = env::join_paths(["tests/fixtures/a.yaml", "tests/fixtures/b.yaml"]).unwrap();
         let config = Sources::load(&sources).unwrap();
