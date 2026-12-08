@@ -1,0 +1,357 @@
+use std::env;
+use std::ffi::{OsStr, OsString};
+use std::fs::{File, Permissions};
+use std::io::{self, ErrorKind, IsTerminal, Read};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus};
+
+use kube::config::Kubeconfig;
+use rustix::fs::{AtFlags, Mode, OFlags, open, openat, renameat, unlinkat};
+use rustix::process::geteuid;
+use serde::{Deserialize, Serialize};
+
+use crate::config::{Discovery, Settings, discover, protected_group};
+use crate::kubeconfig::{self, ContextId, Sources, current_selection};
+use std::io::Write;
+
+const CONFIG: &str = "kubeconfig.yaml";
+const LOCK: &str = "session.lock";
+const GUARD: &str = "session.guard";
+const PREFIX: &str = "kshift-";
+const PRIVATE_FILE: Mode = Mode::from_bits_truncate(0o600);
+const SAFE_OPEN: OFlags = OFlags::NOFOLLOW
+    .union(OFlags::CLOEXEC)
+    .union(OFlags::NONBLOCK);
+
+struct Session {
+    directory: File,
+    guard: File,
+}
+
+fn invalid_session() -> io::Error {
+    io::Error::new(ErrorKind::PermissionDenied, "invalid kshift session")
+}
+
+fn open_directory(path: &Path) -> io::Result<File> {
+    let path: PathBuf = path.components().collect();
+    Ok(open(
+        &path,
+        OFlags::RDONLY | OFlags::DIRECTORY | SAFE_OPEN,
+        Mode::empty(),
+    )?
+    .into())
+}
+
+impl Session {
+    fn open(path: &Path, lock_access: OFlags) -> io::Result<Self> {
+        let temporary = env::temp_dir()
+            .canonicalize()
+            .map_err(|_| invalid_session())?;
+        if !path.is_absolute()
+            || !path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with(PREFIX))
+            || path
+                .parent()
+                .and_then(|path| path.canonicalize().ok())
+                .as_ref()
+                != Some(&temporary)
+        {
+            return Err(invalid_session());
+        }
+
+        let directory = open_directory(path).map_err(|_| invalid_session())?;
+        let metadata = directory.metadata()?;
+        if metadata.uid() != geteuid().as_raw() || metadata.mode() & 0o777 != 0o700 {
+            return Err(invalid_session());
+        }
+
+        Ok(Self {
+            guard: Self::file(&directory, GUARD, lock_access)?,
+            directory,
+        })
+    }
+
+    fn file(directory: &File, name: &str, flags: OFlags) -> io::Result<File> {
+        let file: File = openat(directory, name, flags | SAFE_OPEN, Mode::empty())
+            .map_err(|_| invalid_session())?
+            .into();
+        let metadata = file.metadata()?;
+        if !metadata.is_file()
+            || metadata.nlink() != 1
+            || metadata.uid() != geteuid().as_raw()
+            || metadata.mode() & 0o777 != 0o600
+        {
+            return Err(invalid_session());
+        }
+        Ok(file)
+    }
+
+    fn state(&self) -> io::Result<SessionState> {
+        let mut contents = String::new();
+        Self::file(&self.directory, LOCK, OFlags::RDONLY)?.read_to_string(&mut contents)?;
+        serde_saphyr::from_str(&contents).map_err(|_| invalid_session())
+    }
+
+    fn active(&self) -> io::Result<(ContextId, String, OsString)> {
+        self.guard.lock_shared()?;
+        let state = self.state()?;
+        let mut file = Self::file(&self.directory, CONFIG, OFlags::RDONLY)?;
+        let identity = state.identity(&file)?;
+        let mut contents = String::new();
+        file.read_to_string(&mut contents)?;
+        let config = serde_saphyr::from_str(&contents).map_err(|_| invalid_session())?;
+        let (name, namespace) = current_selection(&config)?;
+        if name != identity.name {
+            return Err(invalid_session());
+        }
+        Ok((identity.context(), namespace.to_owned(), state.sources))
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Identity {
+    device: u64,
+    inode: u64,
+    source: OsString,
+    name: String,
+}
+
+impl Identity {
+    fn context(&self) -> ContextId {
+        ContextId {
+            source: PathBuf::from(&self.source),
+            name: self.name.clone(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct SessionState {
+    sources: OsString,
+    previous: Option<Identity>,
+    selected: Identity,
+}
+
+impl SessionState {
+    fn identity(&self, file: &File) -> io::Result<&Identity> {
+        let metadata = file.metadata()?;
+        std::iter::once(&self.selected)
+            .chain(self.previous.as_ref())
+            .find(|id| id.device == metadata.dev() && id.inode == metadata.ino())
+            .ok_or_else(invalid_session)
+    }
+}
+
+pub(crate) fn original_sources(
+    discover: impl FnOnce() -> io::Result<Discovery>,
+) -> io::Result<OsString> {
+    match env::var_os("KSHIFT_SESSION") {
+        Some(path) => {
+            let session = Session::open(Path::new(&path), OFlags::RDONLY)?;
+            session.guard.lock_shared()?;
+            Ok(session.state()?.sources)
+        }
+        None => Ok(discover()?.sources),
+    }
+}
+
+pub fn list_contexts(output: &mut impl Write) -> io::Result<()> {
+    kubeconfig::list_contexts(&original_sources(discover)?, output)
+}
+
+pub fn current_context(output: &mut impl Write) -> io::Result<()> {
+    match active_selection()? {
+        Some((id, namespace, _)) => writeln!(
+            output,
+            "{}\t{}",
+            id.name.escape_debug(),
+            namespace.escape_debug()
+        ),
+        None => Err(io::Error::other("no active kshift session")),
+    }
+}
+
+pub(crate) fn active_selection() -> io::Result<Option<(ContextId, String, OsString)>> {
+    env::var_os("KSHIFT_SESSION")
+        .map(|path| Session::open(Path::new(&path), OFlags::RDONLY)?.active())
+        .transpose()
+}
+
+pub fn switch_context(name: &str) -> io::Result<Option<ExitStatus>> {
+    switch_context_from(name, None)
+}
+
+pub fn switch_context_from(name: &str, source: Option<&Path>) -> io::Result<Option<ExitStatus>> {
+    let settings = Settings::load()?;
+    activate_context(
+        &settings,
+        |paths| {
+            let sources = Sources::for_source(paths, source)?;
+            let id = sources.identify(name)?;
+            let config = sources.select(&id)?;
+            Ok((id, config))
+        },
+        || match protected_group(&settings.groups, name) {
+            Some(group) => crate::tui::confirm_switch(name, group),
+            None => Ok(true),
+        },
+    )
+}
+
+pub fn pick_and_switch_context() -> io::Result<Option<ExitStatus>> {
+    let settings = Settings::load()?;
+    let Some((id, config)) = crate::tui::pick_with_settings(&settings)? else {
+        return Ok(None);
+    };
+    activate_context(
+        &settings,
+        |paths| {
+            if !env::split_paths(paths).any(|path| path == id.source) {
+                return Err(io::Error::new(
+                    ErrorKind::NotFound,
+                    "selected kubeconfig source is no longer available",
+                ));
+            }
+            Ok((id, config))
+        },
+        || Ok(true),
+    )
+}
+
+fn activate_context(
+    settings: &Settings,
+    prepare: impl FnOnce(&OsStr) -> io::Result<(ContextId, Kubeconfig)>,
+    confirm: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<Option<ExitStatus>> {
+    if let Some(path) = env::var_os("KSHIFT_SESSION") {
+        let session = Session::open(Path::new(&path), OFlags::RDWR)?;
+        let sources = session.state()?.sources;
+        let (id, config) = prepare(&sources)?;
+        if !confirm()? {
+            return Ok(None);
+        }
+        session.guard.lock()?;
+        let state = session.state()?;
+        let current = Session::file(&session.directory, CONFIG, OFlags::RDONLY)?;
+        write_selection(
+            &session.directory,
+            state.sources.clone(),
+            &id,
+            &config,
+            Some(state.identity(&current)?.clone()),
+        )?;
+        return Ok(None);
+    }
+    start_session(settings, prepare, confirm)
+}
+
+fn create_file(directory: &File, name: &str) -> io::Result<File> {
+    Ok(openat(
+        directory,
+        name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | SAFE_OPEN,
+        PRIVATE_FILE,
+    )?
+    .into())
+}
+
+fn write_selection(
+    directory: &File,
+    sources: OsString,
+    id: &ContextId,
+    config: &Kubeconfig,
+    previous: Option<Identity>,
+) -> io::Result<()> {
+    let suffix =
+        getrandom::u64().map_err(|_| io::Error::other("cannot name the session update files"))?;
+    let pending_config = format!(".kubeconfig-{suffix:016x}");
+    let pending_state = format!(".session-{suffix:016x}");
+    let mut file = create_file(directory, &pending_config)?;
+    let result = (|| {
+        serde_saphyr::to_io_writer(&mut file, config)
+            .map_err(|_| io::Error::other("cannot write the session kubeconfig"))?;
+        file.sync_all()?;
+        let metadata = file.metadata()?;
+        let state = SessionState {
+            sources,
+            previous,
+            selected: Identity {
+                device: metadata.dev(),
+                inode: metadata.ino(),
+                source: id.source.as_os_str().to_owned(),
+                name: id.name.clone(),
+            },
+        };
+        let mut lock = create_file(directory, &pending_state)?;
+        serde_saphyr::to_io_writer(&mut lock, &state)
+            .map_err(|_| io::Error::other("cannot write session.lock"))?;
+        lock.sync_all()?;
+        // Until the kubeconfig rename commits, the previous inode still has a matching identity.
+        renameat(directory, pending_state.as_str(), directory, LOCK)?;
+        renameat(directory, pending_config.as_str(), directory, CONFIG)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = unlinkat(directory, pending_config.as_str(), AtFlags::empty());
+        let _ = unlinkat(directory, pending_state.as_str(), AtFlags::empty());
+    }
+    result
+}
+
+fn start_session(
+    settings: &Settings,
+    prepare: impl FnOnce(&OsStr) -> io::Result<(ContextId, Kubeconfig)>,
+    confirm: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<Option<ExitStatus>> {
+    if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
+        return Err(io::Error::other("ctx requires an interactive terminal"));
+    }
+
+    let discovery = settings.discover()?;
+    let sources = discovery.sources;
+    let temporary = env::temp_dir().canonicalize()?;
+    if discovery
+        .roots
+        .iter()
+        .any(|root| temporary.starts_with(root))
+    {
+        return Err(io::Error::new(
+            ErrorKind::PermissionDenied,
+            "session temporary directory overlaps a kubeconfig source location",
+        ));
+    }
+    let (id, config) = prepare(&sources)?;
+    if !confirm()? {
+        return Ok(None);
+    }
+    let directory = tempfile::Builder::new()
+        .prefix(PREFIX)
+        .permissions(Permissions::from_mode(0o700))
+        .tempdir_in(temporary)?;
+    let path = directory.path().join(CONFIG);
+    let kubeconfig = env::join_paths([&path]).map_err(|_| {
+        io::Error::new(
+            ErrorKind::InvalidInput,
+            "temporary directory cannot be used in KUBECONFIG",
+        )
+    })?;
+    let fd = open_directory(directory.path())?;
+    let guard = create_file(&fd, GUARD)?;
+    write_selection(&fd, sources, &id, &config, None)?;
+
+    let shell = env::var_os("SHELL")
+        .filter(|shell| !shell.is_empty())
+        .unwrap_or_else(|| "/bin/sh".into());
+    let status = Command::new(shell)
+        .arg("-i")
+        .env("KUBECONFIG", kubeconfig)
+        .env("KSHIFT_SESSION", directory.path())
+        .status();
+    let cleanup = guard.lock().and_then(|()| directory.close());
+    let status = status?;
+    cleanup?;
+    Ok(Some(status))
+}

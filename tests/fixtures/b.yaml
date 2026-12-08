@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: Config
+current-context: staging
+contexts:
+  - name: dev
+    context:
+      cluster: local-b
+  - name: staging
+    context:
+      cluster: local-b
+      namespace: monitoring
+clusters:
+  - name: local-a
+    cluster:
+      server: https://127.0.0.1:16443
+      certificate-authority: certificates/ca.pem
+  - name: local-b
+    cluster:
+      server: https://127.0.0.1:26443
