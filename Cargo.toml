@@ -9,13 +9,13 @@ license = "MIT"
 base64 = "0.23"
 clap = { version = "4", features = ["derive"] }
 clap_complete = "4.6"
-getrandom = "0.4"
+getrandom = "0.4.4"
 glob = "0.3"
 k8s-openapi = { version = "0.29", features = ["v1_34"] }
-kube = { version = "5.2", default-features = false, features = ["config"] }
+kube = { version = "5.3", default-features = false, features = ["config"] }
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
 rustix = { version = "1", features = ["fs", "process"] }
 serde = { version = "1", features = ["derive"] }
-serde-saphyr = "2.2"
+serde-saphyr = "3.0"
 tempfile = "3"
 x509-parser = { version = "0.18", default-features = false }
