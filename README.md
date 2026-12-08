@@ -57,3 +57,14 @@ To build the Linux release binary at `target/docker/kshift`:
 ```sh
 make build
 ```
+
+## Releases
+
+GitHub Actions runs the Docker checks on pull requests and pushes to `main`.
+To publish a release, tag a commit as `vX.Y.Z` using the version in `Cargo.toml`, then push the tag to GitHub.
+The release contains `.tar.gz` archives for macOS and Linux on x86_64 and ARM64, plus `.deb` and `.rpm` packages for both Linux architectures and a `SHA256SUMS` file.
+The Linux builds use Debian Bookworm and target glibc. The macOS builds use native runners.
+
+## License
+
+kshift is licensed under the [MIT License](LICENSE).
