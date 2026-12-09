@@ -50,6 +50,28 @@ fn open_directory(path: &Path) -> io::Result<File> {
     .into())
 }
 
+fn session_temp_dir() -> io::Result<PathBuf> {
+    let temporary = env::temp_dir().canonicalize()?;
+    let uid = geteuid().as_raw();
+    let mut path = PathBuf::new();
+    // Validate from the root so a writable ancestor cannot swap a checked entry.
+    for component in temporary.components() {
+        path.push(component);
+        let metadata = std::fs::symlink_metadata(&path)?;
+        let mode = metadata.mode();
+        if !metadata.is_dir()
+            || (metadata.uid() != 0 && metadata.uid() != uid)
+            || (mode & 0o022 != 0 && mode & 0o1000 == 0)
+        {
+            return Err(io::Error::new(
+                ErrorKind::PermissionDenied,
+                format!("unsafe session temporary directory component: {path:?}"),
+            ));
+        }
+    }
+    Ok(temporary)
+}
+
 impl Session {
     fn open(path: &Path, lock_access: OFlags) -> io::Result<Self> {
         let temporary = env::temp_dir()
@@ -446,7 +468,7 @@ fn start_session(
 
     let discovery = settings.discover()?;
     let sources = discovery.sources;
-    let temporary = env::temp_dir().canonicalize()?;
+    let temporary = session_temp_dir()?;
     if discovery
         .roots
         .iter()

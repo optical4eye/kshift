@@ -555,6 +555,52 @@ fn session_refuses_temporary_writes_inside_source_directories() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn session_requires_protection_against_renaming_its_temporary_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = test_home();
+    let shared = home.path().join("shared");
+    let private = shared.join("private");
+    fs::create_dir_all(&private).unwrap();
+    fs::set_permissions(&private, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(
+        home.path().join(".bashrc"),
+        "touch \"$HOME/started\"\nexit\n",
+    )
+    .unwrap();
+
+    for mode in [0o770, 0o777] {
+        fs::set_permissions(&shared, fs::Permissions::from_mode(mode)).unwrap();
+        for temporary in [&shared, &private] {
+            let output = start_shell("/bin/bash", "dev", home.path(), temporary)
+                .wait_with_output()
+                .unwrap();
+            assert!(!output.status.success());
+            assert!(
+                String::from_utf8_lossy(&output.stdout)
+                    .contains("unsafe session temporary directory component")
+            );
+            assert!(!home.path().join("started").exists());
+            assert_eq!(fs::read_dir(&shared).unwrap().count(), 1);
+            assert!(fs::read_dir(&private).unwrap().next().is_none());
+        }
+    }
+
+    fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).unwrap();
+    let output = start_shell("/bin/bash", "dev", home.path(), &shared)
+        .wait_with_output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stdout)
+    );
+    assert!(home.path().join("started").exists());
+    assert_eq!(fs::read_dir(&shared).unwrap().count(), 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn bash_session_preserves_source_auth_and_paths() {
     use std::fs;
     use std::io::Write;
