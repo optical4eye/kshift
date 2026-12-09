@@ -2,6 +2,7 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Permissions};
 use std::io::{self, ErrorKind, IsTerminal, Read};
+use std::mem::DropGuard;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -269,36 +270,36 @@ fn write_selection(
         getrandom::u64().map_err(|_| io::Error::other("cannot name the session update files"))?;
     let pending_config = format!(".kubeconfig-{suffix:016x}");
     let pending_state = format!(".session-{suffix:016x}");
+    let cleanup = |name| {
+        let _ = unlinkat(directory, name, AtFlags::empty());
+    };
     let mut file = create_file(directory, &pending_config)?;
-    let result = (|| {
-        serde_saphyr::to_io_writer(&mut file, config)
-            .map_err(|_| io::Error::other("cannot write the session kubeconfig"))?;
-        file.sync_all()?;
-        let metadata = file.metadata()?;
-        let state = SessionState {
-            sources,
-            previous,
-            selected: Identity {
-                device: metadata.dev(),
-                inode: metadata.ino(),
-                source: id.source.as_os_str().to_owned(),
-                name: id.name.clone(),
-            },
-        };
-        let mut lock = create_file(directory, &pending_state)?;
-        serde_saphyr::to_io_writer(&mut lock, &state)
-            .map_err(|_| io::Error::other("cannot write session.lock"))?;
-        lock.sync_all()?;
-        // Until the kubeconfig rename commits, the previous inode still has a matching identity.
-        renameat(directory, pending_state.as_str(), directory, LOCK)?;
-        renameat(directory, pending_config.as_str(), directory, CONFIG)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = unlinkat(directory, pending_config.as_str(), AtFlags::empty());
-        let _ = unlinkat(directory, pending_state.as_str(), AtFlags::empty());
-    }
-    result
+    let pending_config = DropGuard::new(pending_config, cleanup);
+    serde_saphyr::to_io_writer(&mut file, config)
+        .map_err(|_| io::Error::other("cannot write the session kubeconfig"))?;
+    file.sync_all()?;
+    let metadata = file.metadata()?;
+    let state = SessionState {
+        sources,
+        previous,
+        selected: Identity {
+            device: metadata.dev(),
+            inode: metadata.ino(),
+            source: id.source.as_os_str().to_owned(),
+            name: id.name.clone(),
+        },
+    };
+    let mut lock = create_file(directory, &pending_state)?;
+    let pending_state = DropGuard::new(pending_state, cleanup);
+    serde_saphyr::to_io_writer(&mut lock, &state)
+        .map_err(|_| io::Error::other("cannot write session.lock"))?;
+    lock.sync_all()?;
+    // Until the kubeconfig rename commits, the previous inode still has a matching identity.
+    renameat(directory, pending_state.as_str(), directory, LOCK)?;
+    DropGuard::dismiss(pending_state);
+    renameat(directory, pending_config.as_str(), directory, CONFIG)?;
+    DropGuard::dismiss(pending_config);
+    Ok(())
 }
 
 fn start_session(
@@ -372,6 +373,32 @@ mod tests {
         let id = config.identify("dev").unwrap();
         write_selection(&directory, sources, &id, &config.select(&id).unwrap(), None).unwrap();
         (temporary, Session { directory, guard })
+    }
+
+    #[test]
+    fn failed_switch_removes_pending_files() {
+        let (temporary, session) = fixture_session();
+        let state = session.state().unwrap();
+        let sources = Sources::load(&state.sources).unwrap();
+        let next = sources.identify("staging").unwrap();
+        let config_path = temporary.path().join(CONFIG);
+        let original = fs::read(&config_path).unwrap();
+        let lock_path = temporary.path().join(LOCK);
+        fs::remove_file(&lock_path).unwrap();
+        fs::create_dir(&lock_path).unwrap();
+
+        assert!(
+            write_selection(
+                &session.directory,
+                state.sources,
+                &next,
+                &sources.select(&next).unwrap(),
+                Some(state.selected),
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read(config_path).unwrap(), original);
+        assert_eq!(fs::read_dir(temporary.path()).unwrap().count(), 3);
     }
 
     #[test]
