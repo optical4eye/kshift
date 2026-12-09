@@ -103,5 +103,15 @@ jobs:
         shell: bash
         run: |
           sha256sum -- *.tar.gz *.deb *.rpm > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --generate-notes -- *.tar.gz *.deb *.rpm SHA256SUMS
+          if asset_count=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --json assets --jq '.assets | length' 2>/dev/null); then
+            if [[ "$asset_count" != 0 ]]; then
+              printf 'Release %s already has assets. Review them before uploading packages.\n' "$GITHUB_REF_NAME" >&2
+              exit 1
+            fi
+            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              -- *.tar.gz *.deb *.rpm SHA256SUMS
+          else
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --verify-tag --generate-notes -- *.tar.gz *.deb *.rpm SHA256SUMS
+          fi
