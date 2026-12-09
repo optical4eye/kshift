@@ -639,6 +639,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde-saphyr 3.0.0",
+ "signal-hook",
  "tempfile",
  "x509-parser",
 ]
