@@ -76,9 +76,11 @@ If any matching group sets `confirm: true`, switching requires `y` in an interac
 
 ### How sessions work
 
-kshift sets `KUBECONFIG` in the child shell, pointing it at a private temporary file with the selected context and its referenced cluster and user. Relative certificate, key, and token paths are resolved from the source file. Discovery uses only the configured include and exclude entries or the built-in defaults.
+kshift sets `KUBECONFIG` in the child shell, pointing it at a private temporary file with the selected context and its referenced cluster and user. Bash, Zsh, Fish, sh and dash restore that value after startup and before accepting commands. For sh and dash, use a literal path in `ENV`. Relative certificate, key, and token paths are resolved from the source file. Discovery uses only the configured include and exclude entries or the built-in defaults.
 
-The certificate panel checks expiry dates locally for file-based and embedded certificates. OIDC CA checks support the kubeconfig auth provider and the CA flags of `kubectl oidc-login get-token`. Relative kubelogin arguments resolve from the working directory. The panel warns at 30 days remaining. Trust chains and revocation are outside its scope.
+kshift removes the session directory when the shell exits or when kshift receives `SIGHUP` or `SIGTERM`. A forced stop with `SIGKILL` can leave the directory behind.
+
+The certificate panel checks expiry dates locally for file-based and embedded certificates. Files larger than 1 MiB show an unknown status. OIDC CA checks support the kubeconfig auth provider and the CA flags of `kubectl oidc-login get-token`. Relative kubelogin arguments resolve from the working directory. The panel warns at 30 days remaining. Trust chains and revocation are outside its scope.
 
 ## Shell completion
 

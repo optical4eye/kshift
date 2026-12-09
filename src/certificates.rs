@@ -8,6 +8,7 @@ use rustix::fs::{Mode, OFlags, open};
 use x509_parser::{parse_x509_certificate, pem::Pem};
 
 pub(crate) const SECONDS_PER_DAY: u64 = 86_400;
+const MAX_CERTIFICATE_FILE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Status {
@@ -117,7 +118,7 @@ fn read(path: &Path, source: Option<&Path>) -> Option<Vec<u8>> {
     } else {
         source?.parent()?.join(path)
     };
-    let mut file = File::from(
+    let file = File::from(
         open(
             full_path,
             OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK,
@@ -129,8 +130,10 @@ fn read(path: &Path, source: Option<&Path>) -> Option<Vec<u8>> {
         return None;
     }
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).ok()?;
-    Some(bytes)
+    file.take(MAX_CERTIFICATE_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= MAX_CERTIFICATE_FILE_BYTES).then_some(bytes)
 }
 
 fn inspect_bytes(bytes: &[u8], now: i64, certificates: Certificates) -> Option<Status> {
@@ -177,6 +180,20 @@ mod tests {
     const PEM: &[u8] = include_bytes!("../tests/fixtures/certificates/ca.pem");
     const EXPIRES: i64 = 1_828_022_169;
     const DAY: i64 = SECONDS_PER_DAY as i64;
+
+    #[test]
+    fn limits_certificate_file_reads() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        file.as_file().set_len(MAX_CERTIFICATE_FILE_BYTES).unwrap();
+        assert_eq!(
+            read(file.path(), None).unwrap().len() as u64,
+            MAX_CERTIFICATE_FILE_BYTES
+        );
+        file.as_file()
+            .set_len(MAX_CERTIFICATE_FILE_BYTES + 1)
+            .unwrap();
+        assert!(read(file.path(), None).is_none());
+    }
 
     #[test]
     fn reads_relative_files_and_embedded_data_with_fixed_expiration_boundaries() {

@@ -241,6 +241,7 @@ fn start_shell(
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_DATA_HOME", home.join(".local/share"))
         .env("ZDOTDIR", home)
+    .env("ENV", home.join(".shrc"))
         .env_remove("BASH_ENV")
         .env_remove("KSHIFT_CONFIG")
         .env_remove("KSHIFT_SESSION")
@@ -387,15 +388,28 @@ fn interactive_shells_load_the_session_and_allow_switching() {
     fs::create_dir_all(&runtime).unwrap();
     for (shell, startup_file) in [
         ("/bin/bash", ".bashrc"),
-        ("/bin/zsh", ".zshrc"),
+        ("/bin/zsh", "zsh config/.zshrc"),
         ("/bin/fish", ".config/fish/config.fish"),
+        ("/bin/sh", ".shrc"),
     ] {
         let home = tempfile::tempdir_in(&runtime).unwrap();
         let startup = home.path().join(startup_file);
         fs::create_dir_all(startup.parent().unwrap()).unwrap();
+        if shell == "/bin/zsh" {
+            fs::write(
+                home.path().join(".zshenv"),
+                "ZDOTDIR=\"$HOME/zsh config\"\n",
+            )
+            .unwrap();
+        }
+        let override_config = if shell == "/bin/fish" {
+            "set -gx KUBECONFIG \"$HOME/foreign.yaml\""
+        } else {
+            "export KUBECONFIG=\"$HOME/foreign.yaml\""
+        };
         fs::write(
             startup,
-            "printf '%s\\n' \"$KSHIFT_SESSION\" > \"$HOME/session\"\n",
+            format!("printf '%s\\n' \"$KSHIFT_SESSION\" > \"$HOME/session\"\n{override_config}\n"),
         )
         .unwrap();
         fs::write(
@@ -413,8 +427,9 @@ exit 0
 
         let mut child = start_shell(shell, "dev", home.path(), home.path());
         let mut stdin = child.stdin.take().unwrap();
+        let source = if shell == "/bin/sh" { "." } else { "source" };
         stdin
-            .write_all(b"source \"$HOME/check-session\"; exit\n")
+            .write_all(format!("{source} \"$HOME/check-session\"; exit\n").as_bytes())
             .unwrap();
         let output = child.wait_with_output().unwrap();
         assert!(
@@ -436,6 +451,48 @@ exit 0
             FIXTURES.map(|path| fs::read(root.join(path)).unwrap()),
             "{shell}"
         );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn terminating_the_session_process_removes_its_private_kubeconfig() {
+    use std::io::{BufRead, BufReader};
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let originals = source_snapshot(root);
+    for (signal, code) in [("-HUP", 129), ("-TERM", 143)] {
+        let home = test_home();
+        fs::write(
+            home.path().join(".bashrc"),
+            r#"test -f "$KUBECONFIG" || exit 41
+printf '%s\n' "$KSHIFT_SESSION" > "$HOME/session"
+printf '\nKSHIFT_READY %s\n' "$PPID"
+"#,
+        )
+        .unwrap();
+        let mut child = start_shell("/bin/bash", "dev", home.path(), home.path());
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let pid = (&mut stdout)
+            .lines()
+            .map_while(Result::ok)
+            .find_map(|line| line.strip_prefix("KSHIFT_READY ")?.parse::<u32>().ok())
+            .expect("kshift shell did not start");
+        let session = fs::read_to_string(home.path().join("session")).unwrap();
+        let session = Path::new(session.trim());
+        assert!(session.starts_with(home.path()));
+        assert!(session.join("kubeconfig.yaml").is_file());
+        assert!(
+            Command::new("kill")
+                .args([signal, &pid.to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(code));
+        assert!(!session.exists());
+        assert_eq!(source_snapshot(root), originals);
     }
 }
 
@@ -737,7 +794,7 @@ done
 wait "$staging_writer"
 wait "$dev_writer"
 test "$KUBECONFIG" = "$original_path"
-test "$(ls -A "$KSHIFT_SESSION")" = $'kubeconfig.yaml\nsession.guard\nsession.lock'
+test "$(ls -A "$KSHIFT_SESSION")" = $'bashrc\nkubeconfig.yaml\nsession.guard\nsession.lock'
 "$KSHIFT_BIN" ctx staging </dev/null
 test "$("$KSHIFT_BIN" current)" = $'staging\tmonitoring'
 exit

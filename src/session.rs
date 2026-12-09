@@ -4,13 +4,19 @@ use std::fs::{File, Permissions};
 use std::io::{self, ErrorKind, IsTerminal, Read};
 use std::mem::DropGuard;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use kube::config::Kubeconfig;
 use rustix::fs::{AtFlags, Mode, OFlags, open, openat, renameat, unlinkat};
-use rustix::process::geteuid;
+use rustix::process::{Pid, Signal, geteuid, kill_process};
 use serde::{Deserialize, Serialize};
+use signal_hook::{flag, low_level};
 
 use crate::config::{Discovery, Settings, discover, protected_group};
 use crate::kubeconfig::{self, ContextId, Sources, current_selection};
@@ -302,6 +308,133 @@ fn write_selection(
     Ok(())
 }
 
+const RESTORE_KUBECONFIG: &str = r#"
+export KUBECONFIG="${KSHIFT_KUBECONFIG:?}" || exit 1
+unset KSHIFT_KUBECONFIG
+"#;
+
+fn interactive_shell(directory: &Path, fd: &File, kubeconfig: &OsStr) -> io::Result<Command> {
+    let shell = env::var_os("SHELL")
+        .filter(|shell| !shell.is_empty())
+        .unwrap_or_else(|| "/bin/sh".into());
+    let mut command = Command::new(&shell);
+    command
+        .env("KUBECONFIG", kubeconfig)
+        .env("KSHIFT_KUBECONFIG", kubeconfig)
+        .env("KSHIFT_SESSION", directory);
+    match Path::new(&shell).file_name().and_then(OsStr::to_str) {
+        Some("bash") => {
+            let mut rc = create_file(fd, "bashrc")?;
+            rc.write_all(b"if [ -r ~/.bashrc ]; then . ~/.bashrc; fi\n")?;
+            rc.write_all(RESTORE_KUBECONFIG.as_bytes())?;
+            command.arg("--rcfile").arg(directory.join("bashrc"));
+        }
+        Some("zsh") => {
+            create_file(fd, ".zshenv")?.write_all(
+                br#"if [[ -v KSHIFT_ZDOTDIR ]]; then
+    export ZDOTDIR="$KSHIFT_ZDOTDIR"
+else
+    unset ZDOTDIR
+fi
+unset KSHIFT_ZDOTDIR
+if [[ -r "${ZDOTDIR-$HOME}/.zshenv" ]]; then source "${ZDOTDIR-$HOME}/.zshenv"; fi
+if [[ -o rcs ]]; then
+    if [[ -v ZDOTDIR ]]; then export KSHIFT_ZDOTDIR="$ZDOTDIR"; fi
+    export ZDOTDIR="$KSHIFT_SESSION"
+else
+    export KUBECONFIG="${KSHIFT_KUBECONFIG:?}" || exit 1
+    unset KSHIFT_KUBECONFIG
+fi
+"#,
+            )?;
+            let mut rc = create_file(fd, ".zshrc")?;
+            rc.write_all(
+                br#"if [[ -v KSHIFT_ZDOTDIR ]]; then
+    export ZDOTDIR="$KSHIFT_ZDOTDIR"
+else
+    unset ZDOTDIR
+fi
+unset KSHIFT_ZDOTDIR
+if [[ -r "${ZDOTDIR-$HOME}/.zshrc" ]]; then source "${ZDOTDIR-$HOME}/.zshrc"; fi
+"#,
+            )?;
+            rc.write_all(RESTORE_KUBECONFIG.as_bytes())?;
+            command.env("ZDOTDIR", directory);
+            match env::var_os("ZDOTDIR") {
+                Some(original) => command.env("KSHIFT_ZDOTDIR", original),
+                None => command.env_remove("KSHIFT_ZDOTDIR"),
+            };
+        }
+        Some("fish") => {
+            command.args([
+                "--init-command",
+                "test -n \"$KSHIFT_KUBECONFIG\"; and set -gx KUBECONFIG \"$KSHIFT_KUBECONFIG\"; or exit 1; set -e KSHIFT_KUBECONFIG",
+            ]);
+        }
+        Some("sh" | "dash") => {
+            let mut rc = create_file(fd, "shrc")?;
+            rc.write_all(
+                br#"if [ "${KSHIFT_SHELL_ENV+x}" ]; then
+    export ENV="$KSHIFT_SHELL_ENV"
+else
+    unset ENV
+fi
+unset KSHIFT_SHELL_ENV
+if [ -n "${ENV-}" ] && [ -r "$ENV" ]; then . "$ENV"; fi
+"#,
+            )?;
+            rc.write_all(RESTORE_KUBECONFIG.as_bytes())?;
+            command.env("ENV", "${KSHIFT_SESSION}/shrc");
+            match env::var_os("ENV") {
+                Some(original) => command.env("KSHIFT_SHELL_ENV", original),
+                None => command.env_remove("KSHIFT_SHELL_ENV"),
+            };
+        }
+        _ => {
+            return Err(io::Error::new(
+                ErrorKind::Unsupported,
+                "unsupported session shell (use bash, zsh, fish, sh, or dash)",
+            ));
+        }
+    }
+    command.arg("-i");
+    Ok(command)
+}
+
+fn wait_for_shell(mut command: Command, interrupted: &AtomicUsize) -> io::Result<ExitStatus> {
+    if let Some(signal) = Signal::from_named_raw(interrupted.load(Ordering::Relaxed) as i32) {
+        return Ok(ExitStatus::from_raw(signal.as_raw()));
+    }
+    let mut child = command.spawn()?;
+    let mut deadline = None;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let signal = interrupted.load(Ordering::Relaxed) as i32;
+            return Ok(if signal == 0 {
+                status
+            } else {
+                ExitStatus::from_raw(signal)
+            });
+        }
+        if let Some(signal) = Signal::from_named_raw(interrupted.load(Ordering::Relaxed) as i32) {
+            let now = Instant::now();
+            match deadline {
+                None => {
+                    let _ = kill_process(Pid::from_child(&child), signal);
+                    deadline = Some(now + Duration::from_secs(1));
+                }
+                Some(deadline) if now >= deadline => {
+                    let _ = child.kill();
+                    child.wait()?;
+                    return Ok(ExitStatus::from_raw(signal.as_raw()));
+                }
+                Some(_) => {}
+            }
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn start_session(
     settings: &Settings,
     prepare: impl FnOnce(&OsStr) -> io::Result<(ContextId, Kubeconfig)>,
@@ -328,6 +461,16 @@ fn start_session(
     if !confirm()? {
         return Ok(None);
     }
+    let interrupted = Arc::new(AtomicUsize::new(0));
+    let register = |signal: Signal| {
+        let raw = signal.as_raw();
+        let id = flag::register_usize(raw, Arc::clone(&interrupted), raw as usize)?;
+        Ok::<_, io::Error>(DropGuard::new(id, |id| {
+            low_level::unregister(id);
+        }))
+    };
+    let _hangup = register(Signal::HUP)?;
+    let _terminate = register(Signal::TERM)?;
     let directory = tempfile::Builder::new()
         .prefix(PREFIX)
         .permissions(Permissions::from_mode(0o700))
@@ -340,17 +483,11 @@ fn start_session(
         )
     })?;
     let fd = open_directory(directory.path())?;
+    let shell = interactive_shell(directory.path(), &fd, &kubeconfig)?;
     let guard = create_file(&fd, GUARD)?;
     write_selection(&fd, sources, &id, &config, None)?;
 
-    let shell = env::var_os("SHELL")
-        .filter(|shell| !shell.is_empty())
-        .unwrap_or_else(|| "/bin/sh".into());
-    let status = Command::new(shell)
-        .arg("-i")
-        .env("KUBECONFIG", kubeconfig)
-        .env("KSHIFT_SESSION", directory.path())
-        .status();
+    let status = wait_for_shell(shell, &interrupted);
     let cleanup = guard.lock().and_then(|()| directory.close());
     let status = status?;
     cleanup?;
