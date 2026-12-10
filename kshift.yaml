@@ -1,3 +1,6 @@
+# Options are catppuccin-mocha, tokyo-night, and dracula.
+theme: catppuccin-mocha
+
 kubeconfig:
   include:
     - ~/.kube/config

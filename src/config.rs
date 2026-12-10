@@ -10,6 +10,8 @@ use rustix::fs::{Mode, OFlags, open};
 use serde::de::{MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
+use crate::theme::{Palette, Theme};
+
 const MATCH: MatchOptions = MatchOptions {
     case_sensitive: true,
     require_literal_separator: true,
@@ -20,6 +22,7 @@ const MATCH: MatchOptions = MatchOptions {
 #[serde(default, deny_unknown_fields)]
 struct Config {
     kubeconfig: KubeconfigSettings,
+    theme: Theme,
     #[serde(deserialize_with = "ordered_groups")]
     groups: Vec<(String, GroupSettings)>,
 }
@@ -82,6 +85,7 @@ pub(crate) struct Settings {
     config_file: PathBuf,
     kubeconfig: KubeconfigSettings,
     pub(crate) groups: Vec<Group>,
+    pub(crate) theme: &'static Palette,
 }
 
 #[derive(Deserialize)]
@@ -169,6 +173,7 @@ impl Settings {
             config_file,
             kubeconfig: config.kubeconfig,
             groups,
+            theme: config.theme.palette(),
         })
     }
 
@@ -182,7 +187,7 @@ fn parse_settings(contents: &str, config_file: &Path) -> io::Result<Config> {
         let location = error.location();
         io::Error::new(
             ErrorKind::InvalidData,
-            format!("invalid YAML or settings in {config_file:?} ({location:?}). Expected kubeconfig settings and optional groups"),
+            format!("invalid YAML or settings in {config_file:?} ({location:?}). Expected kubeconfig, groups, or theme (catppuccin-mocha, tokyo-night, dracula)"),
         )
     })
 }
@@ -427,4 +432,26 @@ pub(crate) fn read_regular_file(path: &Path) -> io::Result<String> {
     let mut contents = String::new();
     file.read_to_string(&mut contents)?;
     Ok(contents)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::MOCHA;
+    use ratatui::style::Color;
+
+    #[test]
+    fn settings_select_the_theme_or_default_to_mocha() {
+        let path = Path::new("kshift.yaml");
+        for (contents, background) in [
+            ("kubeconfig: {}", MOCHA.background),
+            ("theme: catppuccin-mocha", MOCHA.background),
+            ("theme: tokyo-night", Color::Rgb(26, 27, 38)),
+            ("theme: dracula", Color::Rgb(40, 42, 54)),
+        ] {
+            let config = parse_settings(contents, path).unwrap();
+            assert_eq!(config.theme.palette().background, background);
+        }
+        assert!(parse_settings("theme: unknown", path).is_err());
+    }
 }

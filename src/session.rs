@@ -224,7 +224,7 @@ pub fn switch_context_from(name: &str, source: Option<&Path>) -> io::Result<Opti
             Ok((id, config))
         },
         || match protected_group(&settings.groups, name) {
-            Some(group) => crate::tui::confirm_switch(name, group),
+            Some(group) => crate::tui::confirm_switch(settings.theme, name, group),
             None => Ok(true),
         },
     )

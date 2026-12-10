@@ -53,6 +53,8 @@ The namespace comes from the selected kubeconfig context. Run `exit` or press Ct
 The default configuration file is `~/.config/kshift/kshift.yaml`. The app works without it and looks for `~/.kube/config` and YAML files directly under `~/.kube/` and `~/.kube/configs/`. See the [example configuration](kshift.yaml) for all settings.
 
 ```yaml
+theme: tokyo-night
+
 kubeconfig:
   include:
     - ~/.kube/config
@@ -69,6 +71,8 @@ groups:
 ```
 
 Include and exclude entries accept paths and glob patterns. A directory include reads its immediate YAML files and a file named `config`. Use `**` for recursive patterns. Paths starting with `~/` resolve from home, and other relative patterns resolve from the settings file's directory. An explicit `include: []` disables discovery.
+
+Set `theme` to `catppuccin-mocha` (the default), `tokyo-night`, or `dracula`.
 
 Set `KSHIFT_CONFIG` to use a different file. Relative configuration paths resolve from your working directory.
 

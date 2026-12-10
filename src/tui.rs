@@ -14,7 +14,7 @@ use crate::certificates::{SECONDS_PER_DAY, Status};
 use crate::config::{Group, Settings, protected_group};
 use crate::kubeconfig::{ContextId, ContextSummary, Sources};
 use crate::session::active_selection;
-use crate::theme;
+use crate::theme::Palette;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -24,6 +24,7 @@ enum Mode {
 }
 
 struct Picker<'a> {
+    theme: &'static Palette,
     contexts: &'a [ContextSummary],
     config: &'a Sources,
     active: Option<(&'a ContextId, &'a str)>,
@@ -176,6 +177,7 @@ pub(crate) fn pick_with_settings(
     let config = Sources::load(sources)?;
     let contexts = config.contexts();
     let picker = Picker {
+        theme: settings.theme,
         contexts: &contexts,
         config: &config,
         active: session
@@ -200,7 +202,7 @@ fn with_terminal<T>(run: impl FnOnce(&mut DefaultTerminal) -> io::Result<T>) -> 
     selection.and_then(|selected| restored.map(|()| selected))
 }
 
-pub(crate) fn confirm_switch(name: &str, group: &str) -> io::Result<bool> {
+pub(crate) fn confirm_switch(theme: &Palette, name: &str, group: &str) -> io::Result<bool> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -210,7 +212,7 @@ pub(crate) fn confirm_switch(name: &str, group: &str) -> io::Result<bool> {
 
     with_terminal(|terminal| {
         loop {
-            terminal.draw(|frame| draw_confirmation(frame, name, group))?;
+            terminal.draw(|frame| draw_confirmation(theme, frame, name, group))?;
             match event::read()? {
                 Event::Resize(_, _) => terminal.autoresize()?,
                 Event::Key(key) => {
@@ -245,7 +247,7 @@ fn confirmation_key(key: KeyEvent) -> Option<bool> {
     }
 }
 
-fn draw_confirmation(frame: &mut Frame<'_>, name: &str, group: &str) {
+fn draw_confirmation(theme: &Palette, frame: &mut Frame<'_>, name: &str, group: &str) {
     let screen = frame.area();
     let width = screen.width.min(58);
     let height = screen.height.min(8);
@@ -256,8 +258,8 @@ fn draw_confirmation(frame: &mut Frame<'_>, name: &str, group: &str) {
         height,
     );
     frame.render_widget(Clear, area);
-    let block = panel(" Confirm context switch ")
-        .style(Style::default().fg(theme::TEXT).bg(theme::BACKGROUND));
+    let block = panel(theme, " Confirm context switch ")
+        .style(Style::default().fg(theme.text).bg(theme.background));
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let [message, actions] =
@@ -267,7 +269,7 @@ fn draw_confirmation(frame: &mut Frame<'_>, name: &str, group: &str) {
             Line::from(format!("Switch to context \"{}\"?", name.escape_debug())),
             Line::styled(
                 format!("Protected group: {}", group.escape_debug()),
-                Style::default().fg(theme::WARNING),
+                Style::default().fg(theme.warning),
             ),
         ])
         .wrap(Wrap { trim: false }),
@@ -275,9 +277,9 @@ fn draw_confirmation(frame: &mut Frame<'_>, name: &str, group: &str) {
     );
     frame.render_widget(
         Line::from(vec![
-            Span::styled("[y]", Style::default().fg(theme::ACCENT)),
+            Span::styled("[y]", Style::default().fg(theme.accent)),
             Span::raw(" Confirm    "),
-            Span::styled("[n/Esc]", Style::default().fg(theme::ACCENT)),
+            Span::styled("[n/Esc]", Style::default().fg(theme.accent)),
             Span::raw(" Cancel"),
         ]),
         actions,
@@ -359,7 +361,7 @@ fn choose(
                 .max(1),
             );
             if let Some((name, group)) = pending {
-                draw_confirmation(frame, &name.name, group);
+                draw_confirmation(picker.theme, frame, &name.name, group);
             }
         })?;
 
@@ -445,19 +447,19 @@ fn choose(
     }
 }
 
-fn panel(title: &'static str) -> Block<'static> {
+fn panel(theme: &Palette, title: &'static str) -> Block<'static> {
     Block::bordered()
-        .title(Span::styled(title, Style::default().fg(theme::ACCENT)))
+        .title(Span::styled(title, Style::default().fg(theme.accent)))
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme::BORDER))
+        .border_style(Style::default().fg(theme.border))
         .padding(Padding::horizontal(1))
 }
 
-fn content_panel(title: &'static str, width: u16) -> Block<'static> {
-    panel(title)
+fn content_panel(theme: &Palette, title: &'static str, width: u16) -> Block<'static> {
+    panel(theme, title)
         .title_style(
             Style::default()
-                .fg(theme::ACCENT)
+                .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
         )
         .padding(Padding::horizontal(if width >= 8 { 2 } else { 1 }))
@@ -481,9 +483,10 @@ fn draw(
     mode: Mode,
     certificates: [Status; 3],
 ) -> u16 {
+    let theme = picker.theme;
     let area = frame.area();
     frame.render_widget(
-        Block::default().style(Style::default().fg(theme::TEXT).bg(theme::BACKGROUND)),
+        Block::default().style(Style::default().fg(theme.text).bg(theme.background)),
         area,
     );
     let area = area.inner(Margin::new(
@@ -509,16 +512,14 @@ fn draw(
     .areas(area);
 
     let title_line = Line::from(vec![
-        Span::styled("⇄ ", Style::default().fg(theme::ACCENT)),
+        Span::styled("⇄ ", Style::default().fg(theme.accent)),
         Span::styled(
             "kshift",
-            Style::default()
-                .fg(theme::TEXT)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             concat!(" v", env!("CARGO_PKG_VERSION")),
-            Style::default().fg(theme::VERSION),
+            Style::default().fg(theme.version),
         ),
     ]);
     let [title, current] = Layout::horizontal([
@@ -528,7 +529,7 @@ fn draw(
     .areas(header);
     frame.render_widget(title_line, title);
     let status = picker.active.map_or_else(
-        || Line::styled("No active session", Style::default().fg(theme::MUTED)),
+        || Line::styled("No active session", Style::default().fg(theme.muted)),
         |(id, namespace)| {
             Line::styled(
                 format!(
@@ -536,7 +537,7 @@ fn draw(
                     id.name.escape_debug(),
                     namespace.escape_debug()
                 ),
-                Style::default().fg(theme::SUCCESS),
+                Style::default().fg(theme.success),
             )
         },
     );
@@ -560,7 +561,7 @@ fn draw(
             .into_iter()
             .map(|(key, description)| Line::from(format!("{key:<14}{description}")))
             .collect();
-        frame.render_widget(Paragraph::new(lines).block(panel(" Help ")), content);
+        frame.render_widget(Paragraph::new(lines).block(panel(theme, " Help ")), content);
         0
     } else {
         let [names, details] = panel_areas(content);
@@ -578,7 +579,10 @@ fn draw(
         );
         if !details.is_empty() {
             if matches!(selected, Some(Row::Group { .. })) {
-                frame.render_widget(content_panel(" Context details ", details.width), details);
+                frame.render_widget(
+                    content_panel(theme, " Context details ", details.width),
+                    details,
+                );
             } else {
                 draw_details(
                     frame,
@@ -592,13 +596,13 @@ fn draw(
         rows
     };
 
-    draw_footer(frame, footer, picker.isolated, results.grouped());
+    draw_footer(theme, frame, footer, picker.isolated, results.grouped());
     page_height
 }
 
-fn draw_footer(frame: &mut Frame<'_>, area: Rect, isolated: bool, grouped: bool) {
+fn draw_footer(theme: &Palette, frame: &mut Frame<'_>, area: Rect, isolated: bool, grouped: bool) {
     let area = if area.height == 3 && area.width >= 4 {
-        let block = panel("");
+        let block = panel(theme, "");
         let inner = block.inner(area);
         frame.render_widget(block, area);
         inner
@@ -614,7 +618,7 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, isolated: bool, grouped: bool)
     .spacing(u16::from(isolated && area.width >= status_width + 10))
     .areas(area);
     frame.render_widget(
-        Line::styled(status, Style::default().fg(theme::SUCCESS)),
+        Line::styled(status, Style::default().fg(theme.success)),
         left,
     );
 
@@ -634,7 +638,7 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, isolated: bool, grouped: bool)
             if index > 0 {
                 spans.push(Span::raw(spacing));
             }
-            spans.extend(shortcut(key, label));
+            spans.extend(shortcut(theme, key, label));
         }
         Line::from(spans)
     };
@@ -657,23 +661,23 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, isolated: bool, grouped: bool)
     frame.render_widget(hints.right_aligned(), right);
 }
 
-fn shortcut(key: &'static str, label: &'static str) -> [Span<'static>; 2] {
+fn shortcut(theme: &Palette, key: &'static str, label: &'static str) -> [Span<'static>; 2] {
     [
         Span::styled(
             key,
             Style::default()
-                .fg(theme::ACCENT)
+                .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(label, Style::default().fg(theme::TEXT)),
+        Span::styled(label, Style::default().fg(theme.text)),
     ]
 }
 
-fn draw_search(frame: &mut Frame<'_>, area: Rect, query: &str, count: String) {
+fn draw_search(theme: &Palette, frame: &mut Frame<'_>, area: Rect, query: &str, count: String) {
     let area = if area.height == 3 {
         let block = Block::bordered()
             .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(theme::ACCENT));
+            .border_style(Style::default().fg(theme.accent));
         let inner = block.inner(area);
         frame.render_widget(block, area);
         inner
@@ -687,11 +691,11 @@ fn draw_search(frame: &mut Frame<'_>, area: Rect, query: &str, count: String) {
     ])
     .areas(area);
     frame.render_widget(
-        Line::styled("/ ", Style::default().fg(theme::ACCENT)),
+        Line::styled("/ ", Style::default().fg(theme.accent)),
         prefix,
     );
     frame.render_widget(
-        Line::styled(count, Style::default().fg(theme::MUTED)).right_aligned(),
+        Line::styled(count, Style::default().fg(theme.muted)).right_aligned(),
         total,
     );
     let text = Span::raw(query.escape_debug().to_string());
@@ -699,7 +703,7 @@ fn draw_search(frame: &mut Frame<'_>, area: Rect, query: &str, count: String) {
     let visible = input.width.saturating_sub(1);
     let offset = width.saturating_sub(usize::from(visible));
     let label = if query.is_empty() {
-        Span::styled("Search contexts...", Style::default().fg(theme::MUTED))
+        Span::styled("Search contexts...", Style::default().fg(theme.muted))
     } else {
         text
     };
@@ -720,7 +724,8 @@ fn draw_contexts(
     area: Rect,
     query: Option<&str>,
 ) -> u16 {
-    let block = content_panel(" Contexts ", area.width);
+    let theme = picker.theme;
+    let block = content_panel(theme, " Contexts ", area.width);
     let mut inner = block.inner(area);
     frame.render_widget(block, area);
     if let Some(query) = query {
@@ -732,6 +737,7 @@ fn draw_contexts(
         let [search, rows] =
             Layout::vertical([Constraint::Length(height), Constraint::Fill(1)]).areas(inner);
         draw_search(
+            theme,
             frame,
             search,
             query,
@@ -746,7 +752,7 @@ fn draw_contexts(
             Constraint::Length(1),
         ])
         .areas(inner);
-        draw_divider(frame, divider);
+        draw_divider(theme, frame, divider);
         frame.render_widget(
             Line::styled(
                 format!(
@@ -754,7 +760,7 @@ fn draw_contexts(
                     picker.contexts.len(),
                     picker.cluster_count
                 ),
-                Style::default().fg(theme::MUTED),
+                Style::default().fg(theme.muted),
             ),
             count,
         );
@@ -764,7 +770,7 @@ fn draw_contexts(
     };
     if results.rows.is_empty() {
         frame.render_widget(
-            Line::styled("No matching contexts", Style::default().fg(theme::MUTED)),
+            Line::styled("No matching contexts", Style::default().fg(theme.muted)),
             rows,
         );
         return rows.height;
@@ -794,7 +800,7 @@ fn draw_contexts(
         positions.push(items.len());
         entries.push(Some((index, entry)));
         let selected = list.selected() == Some(index);
-        let accent = Style::default().fg(theme::ACCENT);
+        let accent = Style::default().fg(theme.accent);
         let marker = Span::styled(if selected { "▎" } else { " " }, accent);
         let pointer = Span::styled(if selected { "❯ " } else { "  " }, accent);
         let spans = match entry {
@@ -804,7 +810,7 @@ fn draw_contexts(
                 expanded,
                 ..
             } => {
-                let color = theme::group_color(name, *automatic);
+                let color = theme.group_color(name, *automatic);
                 vec![
                     marker,
                     pointer,
@@ -837,7 +843,7 @@ fn draw_contexts(
                     } else {
                         context.id.name.escape_debug().to_string()
                     },
-                    Style::default().fg(theme::TEXT),
+                    Style::default().fg(theme.text),
                 ),
             ],
         };
@@ -868,7 +874,7 @@ fn draw_contexts(
     frame.render_stateful_widget(
         List::new(items).highlight_style(
             Style::default()
-                .bg(theme::SURFACE)
+                .bg(theme.surface)
                 .add_modifier(Modifier::BOLD),
         ),
         rows,
@@ -891,15 +897,15 @@ fn draw_contexts(
             continue;
         };
         let (mark, color) = match entry {
-            Row::Group { count, .. } => (format!("{count} "), theme::MUTED),
+            Row::Group { count, .. } => (format!("{count} "), theme.muted),
             Row::Context(context) if picker.active.is_some_and(|(id, _)| id == &context.id) => {
-                (" ✓ ".into(), theme::SUCCESS)
+                (" ✓ ".into(), theme.success)
             }
-            Row::Context(_) => (String::new(), theme::TEXT),
+            Row::Context(_) => (String::new(), theme.text),
         };
         let mut style = Style::default().fg(color);
         if list.selected() == Some(*index) {
-            style = style.bg(theme::SURFACE);
+            style = style.bg(theme.surface);
         }
         let y = marks.y + line as u16;
         frame.render_widget(
@@ -910,11 +916,11 @@ fn draw_contexts(
     page_size
 }
 
-fn draw_divider(frame: &mut Frame<'_>, area: Rect) {
+fn draw_divider(theme: &Palette, frame: &mut Frame<'_>, area: Rect) {
     frame.render_widget(
         Block::new()
             .borders(Borders::TOP)
-            .border_style(Style::default().fg(theme::SURFACE)),
+            .border_style(Style::default().fg(theme.surface)),
         area,
     );
 }
@@ -926,12 +932,13 @@ fn draw_details(
     area: Rect,
     certificates: [Status; 3],
 ) {
-    let block = content_panel(" Context details ", area.width);
+    let theme = picker.theme;
+    let block = content_panel(theme, " Context details ", area.width);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let Some(context) = selected else {
         frame.render_widget(
-            Line::styled("No context selected", Style::default().fg(theme::MUTED)),
+            Line::styled("No context selected", Style::default().fg(theme.muted)),
             inner,
         );
         return;
@@ -942,7 +949,7 @@ fn draw_details(
     } else {
         "Not active"
     };
-    let status_color = if active { theme::SUCCESS } else { theme::MUTED };
+    let status_color = if active { theme.success } else { theme.muted };
     let name = context.id.name.escape_debug().to_string();
     let status_width = Line::from(status).width() as u16;
     let stacked = inner.height >= 2
@@ -964,9 +971,7 @@ fn draw_details(
     frame.render_widget(
         Line::styled(
             fit_text(&name, name_area.width, false),
-            Style::default()
-                .fg(theme::TEXT)
-                .add_modifier(Modifier::BOLD),
+            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
         ),
         name_area,
     );
@@ -985,7 +990,7 @@ fn draw_details(
             frame.render_widget(
                 Paragraph::new(error.to_string())
                     .wrap(Wrap { trim: false })
-                    .style(Style::default().fg(theme::ERROR)),
+                    .style(Style::default().fg(theme.error)),
                 body,
             );
             return;
@@ -999,8 +1004,8 @@ fn draw_details(
         .and_then(|cluster| cluster.server.as_deref())
         .and_then(display_server)
         .map_or_else(
-            || ("Unavailable".into(), theme::WARNING),
-            |server| (server, theme::TEXT),
+            || ("Unavailable".into(), theme.warning),
+            |server| (server, theme.text),
         );
     let auth = resolved
         .user
@@ -1024,14 +1029,14 @@ fn draw_details(
         (
             Some("IDENTITY"),
             "Source",
-            Line::styled(source, Style::default().fg(theme::SKY)),
+            Line::styled(source, Style::default().fg(theme.sky)),
         ),
         (
             Some("CLUSTER"),
             "Cluster",
             Line::styled(
                 resolved.cluster.name.escape_debug().to_string(),
-                Style::default().fg(theme::TEXT),
+                Style::default().fg(theme.text),
             ),
         ),
         (
@@ -1053,18 +1058,18 @@ fn draw_details(
                     .unwrap_or("default")
                     .escape_debug()
                     .to_string(),
-                Style::default().fg(theme::TEXT),
+                Style::default().fg(theme.text),
             ),
         ),
         (
             Some("AUTHENTICATION"),
             "User",
             resolved.user.map_or_else(
-                || Line::styled("Not configured", Style::default().fg(theme::MUTED)),
+                || Line::styled("Not configured", Style::default().fg(theme.muted)),
                 |user| {
                     Line::styled(
                         user.name.escape_debug().to_string(),
-                        Style::default().fg(theme::TEXT),
+                        Style::default().fg(theme.text),
                     )
                 },
             ),
@@ -1075,26 +1080,26 @@ fn draw_details(
             Line::styled(
                 auth,
                 Style::default().fg(if auth == "Not configured" {
-                    theme::MUTED
+                    theme.muted
                 } else {
-                    theme::TEXT
+                    theme.text
                 }),
             ),
         ),
         (
             Some("CERTIFICATES"),
             "Cluster CA",
-            certificate_line(certificates[0], values.width),
+            certificate_line(theme, certificates[0], values.width),
         ),
         (
             None,
             "OIDC CA",
-            certificate_line(certificates[1], values.width),
+            certificate_line(theme, certificates[1], values.width),
         ),
         (
             None,
             "Client certificate",
-            certificate_line(certificates[2], values.width),
+            certificate_line(theme, certificates[2], values.width),
         ),
     ];
     let sections = fields
@@ -1108,14 +1113,14 @@ fn draw_details(
     for (section, label, value) in fields {
         if let Some(section) = section.filter(|_| headings) {
             if rules {
-                draw_divider(frame, Rect::new(body.x, y, body.width, 1));
+                draw_divider(theme, frame, Rect::new(body.x, y, body.width, 1));
                 y += 1;
             }
             frame.render_widget(
                 Line::styled(
                     section,
                     Style::default()
-                        .fg(theme::ACCENT)
+                        .fg(theme.accent)
                         .add_modifier(Modifier::BOLD),
                 ),
                 Rect::new(body.x, y, body.width, 1),
@@ -1126,7 +1131,7 @@ fn draw_details(
             break;
         }
         frame.render_widget(
-            Line::styled(label, Style::default().fg(theme::DETAIL_LABEL)),
+            Line::styled(label, Style::default().fg(theme.detail_label)),
             Rect::new(labels.x, y, labels.width, 1),
         );
         frame.render_widget(value, Rect::new(values.x, y, values.width, 1));
@@ -1186,25 +1191,25 @@ fn fit_text(text: &str, width: u16, keep_end: bool) -> String {
     }
 }
 
-fn certificate_line(status: Status, width: u16) -> Line<'static> {
+fn certificate_line(theme: &Palette, status: Status, width: u16) -> Line<'static> {
     let compact = width < 27;
     let (label, color) = match status {
         Status::Valid(seconds) => (
             format!("✓ Valid · {} left", duration_label(seconds, compact)),
-            theme::SUCCESS,
+            theme.success,
         ),
         Status::ExpiresSoon(seconds) => (
             format!("! Expires in {}", duration_label(seconds, compact)),
-            theme::WARNING,
+            theme.warning,
         ),
-        Status::Expired(0..=59) => ("✕ Expired · just now".into(), theme::ERROR),
+        Status::Expired(0..=59) => ("✕ Expired · just now".into(), theme.error),
         Status::Expired(seconds) => (
             format!("✕ Expired · {} ago", duration_label(seconds, compact)),
-            theme::ERROR,
+            theme.error,
         ),
-        Status::NotConfigured => ("Not configured".into(), theme::MUTED),
-        Status::NotYetValid => ("Not yet valid".into(), theme::MUTED),
-        Status::Unknown => ("Unknown".into(), theme::MUTED),
+        Status::NotConfigured => ("Not configured".into(), theme.muted),
+        Status::NotYetValid => ("Not yet valid".into(), theme.muted),
+        Status::Unknown => ("Unknown".into(), theme.muted),
     };
     Line::styled(label, Style::default().fg(color))
 }
@@ -1271,6 +1276,7 @@ mod tests {
     use ratatui::backend::{Backend, TestBackend};
 
     use super::*;
+    use crate::theme::MOCHA;
 
     #[test]
     fn picker_marks_only_the_active_source_for_duplicate_names() {
@@ -1278,6 +1284,7 @@ mod tests {
         let config = Sources::load(&sources).unwrap();
         let contexts = config.contexts();
         let picker = Picker {
+            theme: &MOCHA,
             contexts: &contexts,
             config: &config,
             active: Some((&contexts[1].id, "default")),
@@ -1321,8 +1328,8 @@ mod tests {
         assert_eq!(columns[0], columns[1]);
         let buffer = frame.buffer;
         let marker = buffer.cell((5, 4)).unwrap();
-        assert_eq!((marker.fg, marker.bg), (theme::ACCENT, theme::SURFACE));
-        assert_eq!(buffer.cell((columns[0] as u16, 4)).unwrap().fg, theme::TEXT);
+        assert_eq!((marker.fg, marker.bg), (MOCHA.accent, MOCHA.surface));
+        assert_eq!(buffer.cell((columns[0] as u16, 4)).unwrap().fg, MOCHA.text);
 
         list.select(Some(1));
         let frame = terminal
@@ -1412,6 +1419,7 @@ mod tests {
         let config = Sources::load(&sources).unwrap();
         let contexts = config.contexts();
         let picker = Picker {
+            theme: &MOCHA,
             contexts: &contexts,
             config: &config,
             active: Some((&contexts[2].id, "monitoring")),
@@ -1471,7 +1479,7 @@ mod tests {
                 let status = frame.buffer.cell((details.right() - 4, 4)).unwrap();
                 assert_eq!(
                     (status.symbol(), status.fg, status.bg),
-                    ("e", theme::MUTED, theme::BACKGROUND)
+                    ("e", MOCHA.muted, MOCHA.background)
                 );
                 assert!(rendered.contains("Exec plugin"));
                 assert!(rendered.contains("CERTIFICATES"));
@@ -1480,7 +1488,7 @@ mod tests {
                     assert!(rows[5].contains("/ "));
                     assert!(rows[7].contains("❯ dev"));
                     let search_x = left.x + 3;
-                    assert_eq!(frame.buffer.cell((search_x, 4)).unwrap().fg, theme::ACCENT);
+                    assert_eq!(frame.buffer.cell((search_x, 4)).unwrap().fg, MOCHA.accent);
                     assert_eq!(
                         terminal.backend_mut().get_cursor_position().unwrap(),
                         (search_x + 3, 5).into()
@@ -1498,6 +1506,7 @@ mod tests {
             }
         }
         let picker = Picker {
+            theme: &MOCHA,
             active: None,
             isolated: false,
             ..picker
@@ -1548,37 +1557,37 @@ mod tests {
                 Status::Valid(31 * SECONDS_PER_DAY),
                 30,
                 "✓ Valid · 31 days left",
-                theme::SUCCESS,
+                MOCHA.success,
             ),
             (
                 Status::ExpiresSoon(SECONDS_PER_DAY),
                 30,
                 "! Expires in 1 day",
-                theme::WARNING,
+                MOCHA.warning,
             ),
             (
                 Status::ExpiresSoon(3 * 3_600),
                 20,
                 "! Expires in 3h",
-                theme::WARNING,
+                MOCHA.warning,
             ),
             (
                 Status::ExpiresSoon(1),
                 30,
                 "! Expires in <1 minute",
-                theme::WARNING,
+                MOCHA.warning,
             ),
             (
                 Status::Expired(SECONDS_PER_DAY),
                 20,
                 "✕ Expired · 1d ago",
-                theme::ERROR,
+                MOCHA.error,
             ),
-            (Status::Expired(0), 30, "✕ Expired · just now", theme::ERROR),
-            (Status::NotConfigured, 20, "Not configured", theme::MUTED),
-            (Status::Unknown, 20, "Unknown", theme::MUTED),
+            (Status::Expired(0), 30, "✕ Expired · just now", MOCHA.error),
+            (Status::NotConfigured, 20, "Not configured", MOCHA.muted),
+            (Status::Unknown, 20, "Unknown", MOCHA.muted),
         ] {
-            let line = certificate_line(status, width);
+            let line = certificate_line(&MOCHA, status, width);
             assert_eq!(line.spans[0].content, expected);
             assert_eq!(line.style.fg, Some(color));
             assert!(line.width() <= usize::from(width));
@@ -1607,6 +1616,7 @@ mod tests {
         let config = Sources::load(&sources).unwrap();
         let contexts = config.contexts();
         let picker = Picker {
+            theme: &MOCHA,
             contexts: &contexts,
             config: &config,
             active: Some((&contexts[2].id, "monitoring")),
@@ -1680,15 +1690,15 @@ mod tests {
                 assert!(list_row(gap_y).trim().is_empty());
                 assert!(list_row(bottom - 1).starts_with("3 contexts"));
             }
-            assert_eq!(cell(5, bottom - 2).fg, theme::SURFACE);
+            assert_eq!(cell(5, bottom - 2).fg, MOCHA.surface);
 
             let start = right + 3;
             let end = width - 5;
             assert!(row(start, top + 1, end).starts_with("staging"));
             assert!(row(start, top + 1, end).ends_with("✓ Current context"));
-            assert_eq!(cell(start, top + 1).fg, theme::TEXT);
+            assert_eq!(cell(start, top + 1).fg, MOCHA.text);
             assert!(cell(start, top + 1).modifier.contains(Modifier::BOLD));
-            assert_eq!(cell(end - 1, top + 1).fg, theme::SUCCESS);
+            assert_eq!(cell(end - 1, top + 1).fg, MOCHA.success);
             let details: Vec<_> = (top + 2..bottom).map(|y| row(start, y, end)).collect();
             let rules = details.iter().filter(|line| line.starts_with('─')).count();
             assert_eq!(rules, if height >= 32 { 4 } else { 0 });
@@ -1696,7 +1706,7 @@ mod tests {
                 .iter()
                 .position(|line| line.starts_with("Source"))
                 .unwrap();
-            assert_eq!(cell(start, top + 2 + source as u16).fg, theme::DETAIL_LABEL);
+            assert_eq!(cell(start, top + 2 + source as u16).fg, MOCHA.detail_label);
             if height >= 24 {
                 for heading in ["IDENTITY", "CLUSTER", "AUTHENTICATION", "CERTIFICATES"] {
                     let index = details
@@ -1704,11 +1714,11 @@ mod tests {
                         .position(|line| line.trim_end() == heading)
                         .unwrap();
                     let y = top + 2 + index as u16;
-                    assert_eq!(cell(start, y).fg, theme::ACCENT);
+                    assert_eq!(cell(start, y).fg, MOCHA.accent);
                     assert!(cell(start, y).modifier.contains(Modifier::BOLD));
                     if height >= 32 {
                         assert_eq!(row(start, y - 1, end), "─".repeat(usize::from(end - start)));
-                        assert_eq!(cell(start, y - 1).fg, theme::SURFACE);
+                        assert_eq!(cell(start, y - 1).fg, MOCHA.surface);
                     }
                 }
                 for label in [
@@ -1760,6 +1770,7 @@ users:
         let config = Sources::load(source.as_os_str()).unwrap();
         let contexts = config.contexts();
         let picker = Picker {
+            theme: &MOCHA,
             contexts: &contexts,
             config: &config,
             active: None,
@@ -1828,6 +1839,7 @@ users:
         let contexts = config.contexts();
         let query = "staging";
         let picker = Picker {
+            theme: &MOCHA,
             contexts: &contexts,
             config: &config,
             active: Some((&contexts[0].id, "default")),
@@ -1893,12 +1905,12 @@ users:
                 assert!(rendered.contains("staging"));
                 assert!(rendered.contains("❯ staging"));
                 assert!(frame.buffer.content().iter().any(|cell| {
-                    cell.symbol() == "❯" && cell.fg == theme::ACCENT && cell.bg == theme::SURFACE
+                    cell.symbol() == "❯" && cell.fg == MOCHA.accent && cell.bg == MOCHA.surface
                 }));
                 let search_row = if height == 24 { 4 } else { 2 };
                 let search_start = frame.buffer.cell((5, search_row)).unwrap();
                 assert_eq!(search_start.symbol(), if framed_footer { "╭" } else { "/" });
-                assert_eq!(search_start.fg, theme::ACCENT);
+                assert_eq!(search_start.fg, MOCHA.accent);
             }
         }
     }
