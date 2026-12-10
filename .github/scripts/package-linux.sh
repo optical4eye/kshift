@@ -13,7 +13,11 @@ trap 'rm -rf -- "$work"' EXIT
 deb_dir=$work/deb
 mkdir -p "$deb_dir/DEBIAN" "$output"
 install -Dm755 "$binary" "$deb_dir/usr/bin/kshift"
-install -Dm644 LICENSE "$deb_dir/usr/share/doc/kshift/copyright"
+mkdir -p "$deb_dir/usr/share/doc/kshift"
+{
+  printf 'License: MIT OR Apache-2.0\n\n'
+  cat LICENSE LICENSE-APACHE
+} > "$deb_dir/usr/share/doc/kshift/copyright"
 cat > "$deb_dir/DEBIAN/control" <<EOF
 Package: kshift
 Version: $version-1
@@ -28,15 +32,16 @@ dpkg-deb --root-owner-group --build "$deb_dir" "$output/kshift_${version}-1_${de
 
 rpm_dir=$work/rpm
 install -Dm755 "$binary" "$rpm_dir/SOURCES/kshift"
-install -m 644 LICENSE "$rpm_dir/SOURCES/LICENSE"
+install -m 644 LICENSE LICENSE-APACHE "$rpm_dir/SOURCES/"
 cat > "$work/kshift.spec" <<EOF
 Name: kshift
 Version: $version
 Release: 1
 Summary: Manage local Kubernetes contexts
-License: MIT
+License: MIT OR Apache-2.0
 Source0: kshift
 Source1: LICENSE
+Source2: LICENSE-APACHE
 
 %description
 Manage local Kubernetes contexts.
@@ -44,10 +49,12 @@ Manage local Kubernetes contexts.
 %install
 install -Dm755 "%{SOURCE0}" "%{buildroot}%{_bindir}/kshift"
 install -Dm644 "%{SOURCE1}" "%{buildroot}%{_datadir}/licenses/kshift/LICENSE"
+install -Dm644 "%{SOURCE2}" "%{buildroot}%{_datadir}/licenses/kshift/LICENSE-APACHE"
 
 %files
 %{_bindir}/kshift
 %license %{_datadir}/licenses/kshift/LICENSE
+%license %{_datadir}/licenses/kshift/LICENSE-APACHE
 EOF
 # Keep the prebuilt binary intact and let RPM generate its ELF dependencies.
 rpmbuild -bb --target "$rpm_arch" --define "_topdir $rpm_dir" \
