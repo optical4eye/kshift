@@ -358,7 +358,7 @@ exit
     read_until("Cancel");
     stdin.write_all(b"y").unwrap();
     read_until(" Quit");
-    stdin.write_all(b"/staging\r").unwrap();
+    stdin.write_all(b"/STG\r").unwrap();
     read_until("Cancel");
     stdin.write_all(b"y").unwrap();
     read_until("SWITCH_CONFIRMED");
