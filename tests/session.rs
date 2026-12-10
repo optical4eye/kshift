@@ -142,16 +142,14 @@ fn picker_restores_the_terminal_after_cancel_and_before_launch() {
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     let mut transcript = Vec::new();
     for (marker, keys) in [
-        (" Quit", b"q".as_slice()),
-        (" Quit", b"?"),
-        ("Help", b"\x1b"),
-        ("Context details", b"/"),
-        ("\x1b[?25h", b"\x1b"),
-        ("\x1b[?25l", b"/DEV\r"),
-        ("Session isolated", b"q"),
-        ("Session isolated", b"\x1b[6~"),
-        ("Not configured", b"\x1b[5~"),
-        ("Exec plugin", b"\x1b[6~\r"),
+        (" Quit", b"\x1b".as_slice()),
+        (" Quit", b"DEV\r"),
+        (" Quit", b"q"),
+        ("No matching contexts", b"\x15"),
+        ("Quit", b"/"),
+        ("No matching contexts", b"\x1b"),
+        ("Quit", b"\x1b"),
+        (" Quit", b"\x1b[6~\x1b[5~\x1b[6~\r"),
     ] {
         let mut frame = Vec::new();
         while !frame.ends_with(marker.as_bytes()) {
@@ -328,27 +326,30 @@ exit
     assert!(initial.find("z-open").unwrap() < initial.find("a-protected").unwrap());
     assert!(initial.find("a-protected").unwrap() < initial.find("Other").unwrap());
     assert_eq!(initial.matches("staging").count(), 2);
-    assert!(initial.contains("3 contexts"));
-    assert!(!initial.contains("3/3"));
-    assert!(initial.contains(" Toggle"));
-    assert!(initial.contains("requires confirmation"));
+    assert!(initial.contains("3/3"));
+    assert!(initial.contains(" Fold"));
+    assert!(!initial.contains("API Server"));
     assert!(!initial.contains("private configuration notes"));
     assert!(!initial.contains("empty"));
 
-    // Page Up selects the first heading. Enter leaves it selected, so Space can collapse it.
-    stdin.write_all(b"\x1b[5~\r ").unwrap();
-    read_until("▸");
-    stdin.write_all(b"/staging").unwrap();
+    // Fold from a child row, then type a multi-word query into the collapsed group.
+    stdin.write_all(b"\x1b[5~\x1b[B ").unwrap();
+    read_until("(1)");
+    stdin.write_all(b"STG x").unwrap();
+    read_until("No matching contexts");
+    stdin.write_all(b"\x15").unwrap();
+    read_until("▸ z-open");
+    stdin.write_all(b"\x1b[5~\r\x1b[BSTG\t").unwrap();
     read_until("API Server");
-    stdin.write_all(b"\x1b").unwrap();
-    read_until("▸");
-    stdin.write_all(b" ").unwrap();
-    read_until("▾");
-    stdin.write_all(b"\x1b[B\r").unwrap();
+    stdin.write_all(b"\t").unwrap();
+    read_until("Details");
+    stdin.write_all(b"\r").unwrap();
     let prompt = read_until("Cancel");
-    assert!(prompt.contains("Confirm context switch"));
-    assert!(prompt.contains("Protected group: a-protected"));
-    stdin.write_all(b"\rnq").unwrap();
+    assert!(prompt.contains("Confirm switch"));
+    assert!(prompt.contains("staging"));
+    stdin.write_all(b"\r\rq \t\x1b[BN\r").unwrap();
+    read_until("Cancel");
+    stdin.write_all(b"n\x15\x1b").unwrap();
     read_until("PICKER_CANCELLED");
     assert_eq!(source_snapshot(root), originals);
     read_until("Cancel");
@@ -358,7 +359,7 @@ exit
     read_until("Cancel");
     stdin.write_all(b"y").unwrap();
     read_until(" Quit");
-    stdin.write_all(b"/STG\r").unwrap();
+    stdin.write_all(b"ZOPEN\r").unwrap();
     read_until("Cancel");
     stdin.write_all(b"y").unwrap();
     read_until("SWITCH_CONFIRMED");
