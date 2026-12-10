@@ -24,7 +24,7 @@ enum Command {
         #[arg(long)]
         show_path: bool,
     },
-    /// Select a context by name or open the picker.
+    /// Select a context by name or source, or open the picker.
     Ctx {
         name: Option<String>,
         /// Select a context from this discovered kubeconfig file (defaults to its current-context).
