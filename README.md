@@ -38,6 +38,8 @@ cargo install kshift
 
 Run `kshift` to open the picker. Use the arrow keys or Page Up and Page Down to move, `/` to search, and Enter to switch. A blue cursor marks the selected row, and a green check marks the active context. Press Esc to clear and close search, `?` for help, or `q` to quit the picker.
 
+Fuzzy search matches context names case-insensitively, allowing characters to be skipped. For example, stg matches staging. When contexts are grouped, matches are ranked by relevance within each group.
+
 | Command | What it does |
 | --- | --- |
 | `kshift` or `kshift ctx` | Opens the interactive context picker |

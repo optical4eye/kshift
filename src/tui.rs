@@ -1,3 +1,5 @@
+use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
+use nucleo_matcher::{Config, Matcher, Utf32Str};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Modifier, Style};
@@ -6,6 +8,7 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap,
 };
 use ratatui::{DefaultTerminal, Frame};
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, IsTerminal};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -36,6 +39,29 @@ struct ContextGroup<'a> {
     name: &'a str,
     automatic: bool,
     contexts: Vec<&'a ContextSummary>,
+}
+
+fn search_contexts<'a>(
+    contexts: &'a [ContextSummary],
+    query: &str,
+    matcher: &mut Matcher,
+) -> Vec<&'a ContextSummary> {
+    let pattern = Pattern::new(
+        query,
+        CaseMatching::Ignore,
+        Normalization::Smart,
+        AtomKind::Fuzzy,
+    );
+    let mut buffer = Vec::new();
+    let mut matches: Vec<_> = contexts
+        .iter()
+        .filter_map(|context| {
+            let name = Utf32Str::new(&context.id.name, &mut buffer);
+            pattern.score(name, matcher).map(|score| (context, score))
+        })
+        .collect();
+    matches.sort_by_key(|&(_, score)| Reverse(score));
+    matches.into_iter().map(|(context, _)| context).collect()
 }
 
 fn context_groups<'a>(
@@ -115,14 +141,17 @@ impl<'a> Results<'a> {
                 .map(|&context| Row::Context(context))
                 .collect()
         } else {
-            let names: HashSet<_> = matches.iter().map(|context| &context.id).collect();
+            let ranks: HashMap<_, _> = matches
+                .iter()
+                .enumerate()
+                .map(|(rank, context)| (&context.id, rank))
+                .collect();
             let mut rows = Vec::new();
             for (index, group) in groups.iter().enumerate() {
-                let contexts: Vec<_> = group
+                let mut contexts: Vec<_> = group
                     .contexts
                     .iter()
-                    .copied()
-                    .filter(|context| names.contains(&context.id))
+                    .filter_map(|&context| ranks.get(&context.id).map(|&rank| (context, rank)))
                     .collect();
                 if contexts.is_empty() {
                     continue;
@@ -136,7 +165,14 @@ impl<'a> Results<'a> {
                     expanded,
                 });
                 if expanded {
-                    rows.extend(contexts.into_iter().map(Row::Context));
+                    if searching {
+                        contexts.sort_unstable_by_key(|&(_, rank)| rank);
+                    }
+                    rows.extend(
+                        contexts
+                            .into_iter()
+                            .map(|(context, _)| Row::Context(context)),
+                    );
                 }
             }
             rows
@@ -309,6 +345,7 @@ fn choose(
     let mut list = ListState::default();
     let mut certificate_cache = HashMap::new();
     let mut checked_minute = None;
+    let mut matcher = Matcher::new(Config::DEFAULT);
 
     loop {
         let now = SystemTime::now()
@@ -319,13 +356,14 @@ fn choose(
             certificate_cache.clear();
             checked_minute = Some(minute);
         }
-        let needle = query.to_lowercase();
-        let matches: Vec<_> = picker
-            .contexts
-            .iter()
-            .filter(|context| context.id.name.to_lowercase().contains(&needle))
-            .collect();
-        let results = Results::new(&matches, &groups, &collapsed, !query.is_empty());
+        let matches;
+        let visible = if query.is_empty() {
+            &initial
+        } else {
+            matches = search_contexts(picker.contexts, &query, &mut matcher);
+            &matches
+        };
+        let results = Results::new(visible, &groups, &collapsed, !query.is_empty());
         index = index.min(results.rows.len().saturating_sub(1));
         list.select((!results.rows.is_empty()).then_some(index));
         let selected = results.rows.get(index).copied();
@@ -1355,6 +1393,30 @@ mod tests {
     }
 
     #[test]
+    fn fuzzy_search_matches_skipped_letters_and_ranks_duplicate_names_stably() {
+        let sources = env::join_paths(["tests/fixtures/a.yaml", "tests/fixtures/b.yaml"]).unwrap();
+        let mut contexts = Sources::load(&sources).unwrap().contexts();
+        let mut matcher = Matcher::new(Config::DEFAULT);
+        let matches = search_contexts(&contexts, "STG", &mut matcher);
+        assert_eq!(matches.len(), 1);
+        assert_eq!(matches[0].id.name, "staging");
+        assert!(search_contexts(&contexts, "zzz", &mut matcher).is_empty());
+
+        let mut lower_ranked = contexts.pop().unwrap();
+        assert_eq!(lower_ranked.id.name, "staging");
+        lower_ranked.id.name = "de-v".into();
+        contexts.insert(0, lower_ranked);
+        let matches = search_contexts(&contexts, "DEV", &mut matcher);
+        assert_eq!(
+            matches
+                .iter()
+                .map(|context| &context.id)
+                .collect::<Vec<_>>(),
+            [&contexts[1].id, &contexts[2].id, &contexts[0].id]
+        );
+    }
+
+    #[test]
     fn grouped_search_expands_results_without_changing_collapse_or_unique_counts() {
         let sources = env::join_paths(["tests/fixtures/a.yaml", "tests/fixtures/b.yaml"]).unwrap();
         let contexts = Sources::load(&sources).unwrap().contexts();
@@ -1392,7 +1454,7 @@ mod tests {
             ]
         ));
 
-        let found = Results::new(&[&contexts[0], &contexts[1]], &groups, &collapsed, true);
+        let found = Results::new(&[&contexts[1], &contexts[0]], &groups, &collapsed, true);
         assert_eq!(found.count, 2);
         assert_eq!(
             found
@@ -1401,7 +1463,7 @@ mod tests {
                 .filter_map(|row| row.context())
                 .map(|context| &context.id)
                 .collect::<Vec<_>>(),
-            [&contexts[0].id, &contexts[1].id, &contexts[1].id]
+            [&contexts[1].id, &contexts[0].id, &contexts[1].id]
         );
         assert!(Results::new(&[], &groups, &collapsed, true).rows.is_empty());
         assert_eq!(
