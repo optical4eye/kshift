@@ -4,9 +4,7 @@ use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, Ke
 use ratatui::layout::{Constraint, Layout, Margin, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Block, BorderType, Borders, Clear, List, ListItem, ListState, Padding, Paragraph, Wrap,
-};
+use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 use ratatui::{DefaultTerminal, Frame};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
@@ -19,20 +17,11 @@ use crate::kubeconfig::{ContextId, ContextSummary, Sources};
 use crate::session::active_selection;
 use crate::theme::Palette;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Mode {
-    Browse,
-    Search,
-    Help,
-}
-
 struct Picker<'a> {
     theme: &'static Palette,
     contexts: &'a [ContextSummary],
     config: &'a Sources,
-    active: Option<(&'a ContextId, &'a str)>,
-    isolated: bool,
-    cluster_count: usize,
+    active: Option<&'a ContextId>,
 }
 
 struct ContextGroup<'a> {
@@ -41,27 +30,10 @@ struct ContextGroup<'a> {
     contexts: Vec<&'a ContextSummary>,
 }
 
-fn search_contexts<'a>(
-    contexts: &'a [ContextSummary],
-    query: &str,
-    matcher: &mut Matcher,
-) -> Vec<&'a ContextSummary> {
-    let pattern = Pattern::new(
-        query,
-        CaseMatching::Ignore,
-        Normalization::Smart,
-        AtomKind::Fuzzy,
-    );
-    let mut buffer = Vec::new();
-    let mut matches: Vec<_> = contexts
-        .iter()
-        .filter_map(|context| {
-            let name = Utf32Str::new(&context.id.name, &mut buffer);
-            pattern.score(name, matcher).map(|score| (context, score))
-        })
-        .collect();
-    matches.sort_by_key(|&(_, score)| Reverse(score));
-    matches.into_iter().map(|(context, _)| context).collect()
+struct SearchMatch {
+    score: u32,
+    indices: Vec<u32>,
+    byte_offsets: bool,
 }
 
 fn context_groups<'a>(
@@ -111,80 +83,172 @@ enum Row<'a> {
         count: usize,
         expanded: bool,
     },
-    Context(&'a ContextSummary),
+    Context(&'a ContextSummary, Option<usize>),
 }
 
 impl<'a> Row<'a> {
     fn context(self) -> Option<&'a ContextSummary> {
         match self {
-            Self::Context(context) => Some(context),
+            Self::Context(context, _) => Some(context),
             Self::Group { .. } => None,
         }
+    }
+
+    fn group(self) -> Option<usize> {
+        match self {
+            Self::Group { index, .. } => Some(index),
+            Self::Context(_, group) => group,
+        }
+    }
+
+    fn same_entry(self, other: Self) -> bool {
+        self.group() == other.group()
+            && self.context().map(|context| &context.id)
+                == other.context().map(|context| &context.id)
     }
 }
 
 struct Results<'a> {
     count: usize,
     rows: Vec<Row<'a>>,
+    context_matches: HashMap<&'a ContextId, SearchMatch>,
+    group_matches: HashMap<usize, SearchMatch>,
 }
 
 impl<'a> Results<'a> {
     fn new(
-        matches: &[&'a ContextSummary],
+        contexts: &'a [ContextSummary],
         groups: &[ContextGroup<'a>],
         collapsed: &HashSet<usize>,
-        searching: bool,
+        query: &str,
+        matcher: &mut Matcher,
     ) -> Self {
-        let rows = if groups.is_empty() {
-            matches
+        let pattern = (!query.is_empty()).then(|| {
+            Pattern::new(
+                query,
+                CaseMatching::Ignore,
+                Normalization::Smart,
+                AtomKind::Fuzzy,
+            )
+        });
+        let searching = pattern.is_some();
+        let mut buffer = Vec::new();
+        let mut indices = Vec::new();
+        let mut match_name = |name: &str| {
+            let pattern = pattern.as_ref()?;
+            let name = Utf32Str::new(name, &mut buffer);
+            indices.clear();
+            let score = pattern.indices(name, matcher, &mut indices)?;
+            indices.sort_unstable();
+            indices.dedup();
+            Some(SearchMatch {
+                score,
+                indices: indices.clone(),
+                byte_offsets: name.is_ascii(),
+            })
+        };
+        let context_matches: HashMap<_, _> = if searching {
+            contexts
                 .iter()
-                .map(|&context| Row::Context(context))
+                .filter_map(|context| {
+                    match_name(&context.id.name).map(|found| (&context.id, found))
+                })
                 .collect()
         } else {
-            let ranks: HashMap<_, _> = matches
-                .iter()
-                .enumerate()
-                .map(|(rank, context)| (&context.id, rank))
-                .collect();
-            let mut rows = Vec::new();
-            for (index, group) in groups.iter().enumerate() {
-                let mut contexts: Vec<_> = group
-                    .contexts
-                    .iter()
-                    .filter_map(|&context| ranks.get(&context.id).map(|&rank| (context, rank)))
-                    .collect();
-                if contexts.is_empty() {
-                    continue;
+            HashMap::new()
+        };
+        let mut group_matches = HashMap::new();
+        let mut rows = Vec::new();
+        let sections = groups
+            .iter()
+            .enumerate()
+            .map(Some)
+            .chain(groups.is_empty().then_some(None));
+        for section in sections {
+            let found = section.and_then(|(_, group)| match_name(group.name));
+            let mut candidates: Vec<_> = match section {
+                Some((_, group)) => group.contexts.clone(),
+                None => contexts.iter().collect(),
+            };
+            if searching {
+                if found.is_none() {
+                    candidates.retain(|context| context_matches.contains_key(&context.id));
+                }
+                candidates.sort_by_key(|context| {
+                    Reverse(context_matches.get(&context.id).map(|found| found.score))
+                });
+            }
+            if candidates.is_empty() {
+                continue;
+            }
+            let parent = if let Some((index, group)) = section {
+                if let Some(found) = found {
+                    group_matches.insert(index, found);
                 }
                 let expanded = searching || !collapsed.contains(&index);
                 rows.push(Row::Group {
                     index,
                     name: group.name,
                     automatic: group.automatic,
-                    count: contexts.len(),
+                    count: candidates.len(),
                     expanded,
                 });
-                if expanded {
-                    if searching {
-                        contexts.sort_unstable_by_key(|&(_, rank)| rank);
-                    }
-                    rows.extend(
-                        contexts
-                            .into_iter()
-                            .map(|(context, _)| Row::Context(context)),
-                    );
+                if !expanded {
+                    continue;
                 }
-            }
-            rows
+                Some(index)
+            } else {
+                None
+            };
+            rows.extend(
+                candidates
+                    .into_iter()
+                    .map(|context| Row::Context(context, parent)),
+            );
+        }
+        let count = if !searching {
+            contexts.len()
+        } else if groups.is_empty() {
+            rows.len()
+        } else {
+            rows.iter()
+                .filter_map(|row| row.context().map(|context| &context.id))
+                .collect::<HashSet<_>>()
+                .len()
         };
         Self {
-            count: matches.len(),
+            count,
             rows,
+            context_matches,
+            group_matches,
         }
     }
 
-    fn grouped(&self) -> bool {
-        matches!(self.rows.first(), Some(Row::Group { .. }))
+    fn selection(&self, previous: Option<Row<'_>>, searching: bool) -> Option<usize> {
+        if let Some(previous) = previous {
+            if let Some(index) = self.rows.iter().position(|row| row.same_entry(previous)) {
+                return Some(index);
+            }
+            if let Some(context) = previous.context()
+                && let Some(index) = self.rows.iter().position(|row| {
+                    row.context()
+                        .is_some_and(|visible| visible.id == context.id)
+                })
+            {
+                return Some(index);
+            }
+            if !searching
+                && let Some(index) = self.rows.iter().position(|row| {
+                    matches!(row, Row::Group { .. }) && row.group() == previous.group()
+                })
+            {
+                return Some(index);
+            }
+        }
+        self.rows
+            .iter()
+            .position(|row| row.context().is_some())
+            .or_else(|| (!searching && !self.rows.is_empty()).then_some(0))
     }
 }
 
@@ -216,16 +280,7 @@ pub(crate) fn pick_with_settings(
         theme: settings.theme,
         contexts: &contexts,
         config: &config,
-        active: session
-            .as_ref()
-            .map(|(id, namespace, _)| (id, namespace.as_str())),
-        isolated: session.is_some(),
-        cluster_count: contexts
-            .iter()
-            .filter(|context| !context.cluster.is_empty())
-            .map(|context| (&context.id.source, &context.cluster))
-            .collect::<HashSet<_>>()
-            .len(),
+        active: session.as_ref().map(|(id, _, _)| id),
     };
     with_terminal(|terminal| choose(terminal, &picker, &settings.groups))?
         .map(|id| config.select(&id).map(|config| (id, config)))
@@ -238,7 +293,7 @@ fn with_terminal<T>(run: impl FnOnce(&mut DefaultTerminal) -> io::Result<T>) -> 
     selection.and_then(|selected| restored.map(|()| selected))
 }
 
-pub(crate) fn confirm_switch(theme: &Palette, name: &str, group: &str) -> io::Result<bool> {
+pub(crate) fn confirm_switch(theme: &Palette, name: &str) -> io::Result<bool> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -248,7 +303,7 @@ pub(crate) fn confirm_switch(theme: &Palette, name: &str, group: &str) -> io::Re
 
     with_terminal(|terminal| {
         loop {
-            terminal.draw(|frame| draw_confirmation(theme, frame, name, group))?;
+            terminal.draw(|frame| draw_confirmation(theme, frame, name))?;
             match event::read()? {
                 Event::Resize(_, _) => terminal.autoresize()?,
                 Event::Key(key) => {
@@ -272,21 +327,36 @@ fn confirmation_key(key: KeyEvent) -> Option<bool> {
     }
     if key
         .modifiers
-        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
     {
         return None;
     }
     match key.code {
-        KeyCode::Char('y') => Some(true),
-        KeyCode::Char('n') | KeyCode::Esc => Some(false),
+        KeyCode::Char('y' | 'Y') => Some(true),
+        KeyCode::Char('n' | 'N') | KeyCode::Esc => Some(false),
         _ => None,
     }
 }
 
-fn draw_confirmation(theme: &Palette, frame: &mut Frame<'_>, name: &str, group: &str) {
+fn draw_confirmation(theme: &Palette, frame: &mut Frame<'_>, name: &str) {
     let screen = frame.area();
-    let width = screen.width.min(58);
-    let height = screen.height.min(8);
+    frame
+        .buffer_mut()
+        .set_style(screen, Style::default().add_modifier(Modifier::DIM));
+    let name = name.escape_debug().to_string();
+    let actions = Line::from(vec![
+        Span::styled("y", Style::default().fg(theme.accent)),
+        Span::raw(" Confirm   "),
+        Span::styled("n / Esc", Style::default().fg(theme.accent)),
+        Span::raw(" Cancel"),
+    ]);
+    let width = (Span::raw(&name).width() + 15)
+        .max(actions.width() + 4)
+        .min(72)
+        .min(usize::from(screen.width)) as u16;
+    let body_width = usize::from(width.saturating_sub(4)).max(1);
+    let lines = (Span::raw(&name).width() + 11).div_ceil(body_width).min(3) as u16;
+    let height = screen.height.min(lines + 5);
     let area = Rect::new(
         screen.x + (screen.width - width) / 2,
         screen.y + (screen.height - height) / 2,
@@ -294,32 +364,50 @@ fn draw_confirmation(theme: &Palette, frame: &mut Frame<'_>, name: &str, group: 
         height,
     );
     frame.render_widget(Clear, area);
-    let block = panel(theme, " Confirm context switch ")
+    let block = Block::bordered()
+        .title(" Confirm switch ")
+        .title_style(
+            Style::default()
+                .fg(theme.warning)
+                .add_modifier(Modifier::BOLD),
+        )
+        .border_style(Style::default().fg(theme.warning))
         .style(Style::default().fg(theme.text).bg(theme.background));
     let inner = block.inner(area);
+    let inner = inner.inner(Margin::new(u16::from(inner.width >= 4), 0));
     frame.render_widget(block, area);
-    let [message, actions] =
-        Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(inner);
-    frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(format!("Switch to context \"{}\"?", name.escape_debug())),
-            Line::styled(
-                format!("Protected group: {}", group.escape_debug()),
-                Style::default().fg(theme.warning),
-            ),
-        ])
-        .wrap(Wrap { trim: false }),
-        message,
-    );
-    frame.render_widget(
+    let [message, actions_area] = Layout::vertical([
+        Constraint::Fill(1),
+        Constraint::Length(u16::from(inner.height >= 2)),
+    ])
+    .areas(inner);
+    let inset = u16::from(message.height > lines);
+    let message = Rect {
+        y: message.y + inset,
+        height: message.height.saturating_sub(inset).min(lines),
+        ..message
+    };
+    let name_style = Style::default()
+        .fg(theme.warning)
+        .add_modifier(Modifier::BOLD);
+    let prompt = if message.width >= 12 {
         Line::from(vec![
-            Span::styled("[y]", Style::default().fg(theme.accent)),
-            Span::raw(" Confirm    "),
-            Span::styled("[n/Esc]", Style::default().fg(theme.accent)),
-            Span::raw(" Cancel"),
-        ]),
-        actions,
-    );
+            Span::raw("Switch to "),
+            Span::styled(name, name_style),
+            Span::raw("?"),
+        ])
+    } else {
+        Line::styled(fit_text(&name, message.width), name_style)
+    };
+    frame.render_widget(Paragraph::new(prompt).wrap(Wrap { trim: false }), message);
+    if actions.width() <= usize::from(actions_area.width) {
+        frame.render_widget(actions, actions_area);
+    } else {
+        frame.render_widget(
+            Line::styled("y / n / Esc", Style::default().fg(theme.accent)),
+            actions_area,
+        );
+    }
 }
 
 fn choose(
@@ -328,79 +416,67 @@ fn choose(
     rules: &[Group],
 ) -> io::Result<Option<ContextId>> {
     let mut query = String::new();
-    let mut mode = Mode::Browse;
     let groups = context_groups(rules, picker.contexts);
     let mut collapsed = HashSet::new();
-    let mut pending: Option<(&ContextId, &str)> = None;
-    let initial: Vec<_> = picker.contexts.iter().collect();
-    let mut index = picker
-        .active
-        .and_then(|(name, _)| {
-            Results::new(&initial, &groups, &collapsed, false)
-                .rows
-                .iter()
-                .position(|row| row.context().is_some_and(|context| &context.id == name))
-        })
-        .unwrap_or_default();
-    let mut list = ListState::default();
+    let mut details = false;
+    let mut pending: Option<&ContextId> = None;
+    let mut matcher = Matcher::new(Config::DEFAULT);
+    let mut results = Results::new(picker.contexts, &groups, &collapsed, &query, &mut matcher);
+    let mut list = ListState::default().with_selected(
+        picker
+            .active
+            .and_then(|id| {
+                results
+                    .rows
+                    .iter()
+                    .position(|row| row.context().is_some_and(|context| &context.id == id))
+            })
+            .or_else(|| results.selection(None, false)),
+    );
     let mut certificate_cache = HashMap::new();
     let mut checked_minute = None;
-    let mut matcher = Matcher::new(Config::DEFAULT);
 
     loop {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |time| time.as_secs() as i64);
-        let minute = now.div_euclid(60);
-        if checked_minute != Some(minute) {
-            certificate_cache.clear();
-            checked_minute = Some(minute);
-        }
-        let matches;
-        let visible = if query.is_empty() {
-            &initial
-        } else {
-            matches = search_contexts(picker.contexts, &query, &mut matcher);
-            &matches
-        };
-        let results = Results::new(visible, &groups, &collapsed, !query.is_empty());
-        index = index.min(results.rows.len().saturating_sub(1));
-        list.select((!results.rows.is_empty()).then_some(index));
-        let selected = results.rows.get(index).copied();
-        let certificates =
-            selected
-                .and_then(Row::context)
-                .map_or([Status::NotConfigured; 3], |context| {
-                    *certificate_cache.entry(&context.id).or_insert_with(|| {
-                        picker
-                            .config
-                            .resolve(&context.id)
-                            .map_or([Status::Unknown; 3], |resolved| {
-                                resolved.certificates(&context.id.source, now)
-                            })
+        let selected = list
+            .selected()
+            .and_then(|index| results.rows.get(index))
+            .copied();
+        let mut certificates = [Status::NotConfigured; 3];
+        if details && let Some(context) = selected.and_then(Row::context) {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |time| time.as_secs() as i64);
+            let minute = now.div_euclid(60);
+            if checked_minute != Some(minute) {
+                certificate_cache.clear();
+                checked_minute = Some(minute);
+            }
+            certificates = *certificate_cache.entry(&context.id).or_insert_with(|| {
+                picker
+                    .config
+                    .resolve(&context.id)
+                    .map_or([Status::Unknown; 3], |resolved| {
+                        resolved.certificates(&context.id.source, now)
                     })
-                });
+            });
+        }
         let mut page_size = 1;
         terminal.draw(|frame| {
             page_size = usize::from(
                 draw(
                     frame,
                     picker,
-                    &query,
                     &results,
                     &mut list,
-                    if pending.is_some() && mode == Mode::Search {
-                        Mode::Browse
-                    } else {
-                        mode
+                    View {
+                        query: &query,
+                        details,
+                        confirmation: pending.map(|id| id.name.as_str()),
+                        certificates,
                     },
-                    certificates,
                 )
                 .max(1),
             );
-            if let Some((name, group)) = pending {
-                draw_confirmation(picker.theme, frame, &name.name, group);
-            }
         })?;
 
         let key = match event::read()? {
@@ -408,328 +484,290 @@ fn choose(
                 terminal.autoresize()?;
                 continue;
             }
-            Event::Key(key) => key,
+            Event::Key(key) if key.kind != KeyEventKind::Release => key,
             _ => continue,
         };
-        if key.kind == KeyEventKind::Release {
-            continue;
-        }
-        let plain = !key
-            .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         if matches!(key.code, KeyCode::Char('c' | 'C'))
             && key.modifiers.contains(KeyModifiers::CONTROL)
         {
             return Ok(None);
         }
-        if let Some((name, _)) = pending {
+        if let Some(id) = pending {
             match confirmation_key(key) {
-                Some(true) => return Ok(Some(name.clone())),
+                Some(true) => return Ok(Some(id.clone())),
                 Some(false) => pending = None,
                 None => {}
             }
             continue;
         }
-        if mode == Mode::Help {
-            match key.code {
-                KeyCode::Esc | KeyCode::Char('?') => mode = Mode::Browse,
-                KeyCode::Char('q') if plain => return Ok(None),
-                _ => {}
-            }
-            continue;
-        }
 
+        let plain = !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER);
+        let index = list.selected().unwrap_or_default();
+        let last = results.rows.len().saturating_sub(1);
+        let mut previous = selected;
         match key.code {
-            KeyCode::Esc if mode == Mode::Search => {
-                query.clear();
-                mode = Mode::Browse;
-                index = 0;
+            KeyCode::Esc if query.is_empty() => return Ok(None),
+            KeyCode::Esc => query.clear(),
+            KeyCode::Char('u' | 'U') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                query.clear()
             }
-            KeyCode::Char('q') if plain && mode == Mode::Browse => return Ok(None),
-            KeyCode::Char('?') if plain && mode == Mode::Browse => mode = Mode::Help,
-            KeyCode::Char('/') if plain && mode == Mode::Browse => mode = Mode::Search,
-            KeyCode::Char(' ') if plain && mode == Mode::Browse && !groups.is_empty() => {
-                if let Some(Row::Group { index, .. }) = selected
-                    && !collapsed.remove(&index)
-                {
-                    collapsed.insert(index);
+            KeyCode::Backspace => {
+                query.pop();
+            }
+            KeyCode::Char(' ') | KeyCode::Enter
+                if query.is_empty()
+                    && plain
+                    && (key.code == KeyCode::Char(' ')
+                        || matches!(selected, Some(Row::Group { .. }))) =>
+            {
+                let Some(group) = selected.and_then(Row::group) else {
+                    continue;
+                };
+                if !collapsed.remove(&group) {
+                    collapsed.insert(group);
                 }
+                previous = results
+                    .rows
+                    .iter()
+                    .copied()
+                    .find(|row| matches!(row, Row::Group { index, .. } if *index == group));
             }
+            KeyCode::Char(character) if plain && !character.is_control() => query.push(character),
             KeyCode::Enter => {
                 if let Some(context) = selected.and_then(Row::context) {
-                    if let Some(group) = protected_group(rules, &context.id.name) {
-                        pending = Some((&context.id, group));
-                        continue;
+                    if protected_group(rules, &context.id.name).is_some() {
+                        pending = Some(&context.id);
+                    } else {
+                        return Ok(Some(context.id.clone()));
                     }
-                    return Ok(Some(context.id.clone()));
                 }
+                continue;
             }
-            KeyCode::Up => index = index.saturating_sub(1),
-            KeyCode::Down => index = (index + 1).min(results.rows.len().saturating_sub(1)),
-            KeyCode::PageUp => index = index.saturating_sub(page_size),
-            KeyCode::PageDown => {
-                index = index
-                    .saturating_add(page_size)
-                    .min(results.rows.len().saturating_sub(1));
+            KeyCode::Tab => {
+                details = !details;
+                continue;
             }
-            KeyCode::Backspace if mode == Mode::Search => {
-                query.pop();
-                index = usize::from(!query.is_empty() && !groups.is_empty());
+            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown => {
+                let next = match key.code {
+                    KeyCode::Up => index.saturating_sub(1),
+                    KeyCode::Down => index.saturating_add(1),
+                    KeyCode::PageUp => index.saturating_sub(page_size),
+                    _ => index.saturating_add(page_size),
+                }
+                .min(last);
+                list.select((!results.rows.is_empty()).then_some(next));
+                continue;
             }
-            KeyCode::Char(character) if plain && mode == Mode::Search => {
-                query.push(character);
-                index = usize::from(!groups.is_empty());
-            }
-            _ => {}
+            _ => continue,
         }
+        results = Results::new(picker.contexts, &groups, &collapsed, &query, &mut matcher);
+        list.select(results.selection(previous, !query.is_empty()));
     }
 }
 
-fn panel(theme: &Palette, title: &'static str) -> Block<'static> {
-    Block::bordered()
-        .title(Span::styled(title, Style::default().fg(theme.accent)))
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme.border))
-        .padding(Padding::horizontal(1))
-}
-
-fn content_panel(theme: &Palette, title: &'static str, width: u16) -> Block<'static> {
-    panel(theme, title)
-        .title_style(
-            Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::BOLD),
-        )
-        .padding(Padding::horizontal(if width >= 8 { 2 } else { 1 }))
-}
-
-fn panel_areas(area: Rect) -> [Rect; 2] {
-    if area.width < 24 {
-        return [area, Rect::default()];
-    }
-    Layout::horizontal([Constraint::Ratio(1, 3), Constraint::Fill(1)])
-        .spacing(2)
-        .areas(area)
+struct View<'a> {
+    query: &'a str,
+    details: bool,
+    confirmation: Option<&'a str>,
+    certificates: [Status; 3],
 }
 
 fn draw(
     frame: &mut Frame<'_>,
     picker: &Picker<'_>,
-    query: &str,
     results: &Results<'_>,
     list: &mut ListState,
-    mode: Mode,
-    certificates: [Status; 3],
+    view: View<'_>,
 ) -> u16 {
     let theme = picker.theme;
-    let area = frame.area();
+    let screen = frame.area();
     frame.render_widget(
         Block::default().style(Style::default().fg(theme.text).bg(theme.background)),
-        area,
+        screen,
     );
-    let area = area.inner(Margin::new(
-        if area.width >= 24 { 2 } else { 0 },
-        u16::from(area.height >= 20),
+    let area = screen.inner(Margin::new(
+        u16::from(screen.width >= 16),
+        u16::from(screen.height >= 12),
     ));
-    let footer_height = match area.height {
-        10.. => 3,
-        5.. => 1,
-        _ => 0,
-    };
-    let [header, _, content, _, footer] = Layout::vertical([
-        Constraint::Length(u16::from(area.height >= 5)),
-        Constraint::Length(u16::from(area.height >= 15)),
+    let header_height = u16::from(area.height >= 5);
+    let [header, _, search, rule, content, footer_rule, keys] = Layout::vertical([
+        Constraint::Length(header_height),
+        Constraint::Length(header_height),
+        Constraint::Length(1),
+        Constraint::Length(u16::from(area.height >= 6)),
         Constraint::Fill(1),
-        Constraint::Length(u16::from(if mode == Mode::Help {
-            footer_height == 3
-        } else {
-            footer_height == 1
-        })),
-        Constraint::Length(footer_height),
+        Constraint::Length(u16::from(area.height >= 8)),
+        Constraint::Length(u16::from(area.height >= 4)),
     ])
     .areas(area);
 
-    let title_line = Line::from(vec![
-        Span::styled("⇄ ", Style::default().fg(theme.accent)),
+    let title = Line::from(vec![
         Span::styled(
             "kshift",
-            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            concat!(" v", env!("CARGO_PKG_VERSION")),
-            Style::default().fg(theme.version),
-        ),
-    ]);
-    let [title, current] = Layout::horizontal([
-        Constraint::Length(title_line.width() as u16 + 2),
-        Constraint::Fill(1),
-    ])
-    .areas(header);
-    frame.render_widget(title_line, title);
-    let status = picker.active.map_or_else(
-        || Line::styled("No active session", Style::default().fg(theme.muted)),
-        |(id, namespace)| {
-            Line::styled(
-                format!(
-                    "● {} / {}",
-                    id.name.escape_debug(),
-                    namespace.escape_debug()
-                ),
-                Style::default().fg(theme.success),
-            )
-        },
-    );
-    frame.render_widget(status.right_aligned(), current);
-
-    let page_height = if mode == Mode::Help {
-        let mut shortcuts = vec![
-            ("↑ / ↓", "Move between contexts"),
-            ("PgUp / PgDn", "Move one page"),
-            ("Enter", "Switch to the selected context"),
-            ("/", "Start a search"),
-            ("Backspace", "Remove a search character"),
-            ("Esc", "Clear search"),
-            ("Esc / ?", "Close help"),
-            ("q", "Quit the picker"),
-        ];
-        if results.grouped() {
-            shortcuts.insert(2, ("Space", "Toggle the selected group"));
-        }
-        let lines: Vec<_> = shortcuts
-            .into_iter()
-            .map(|(key, description)| Line::from(format!("{key:<14}{description}")))
-            .collect();
-        frame.render_widget(Paragraph::new(lines).block(panel(theme, " Help ")), content);
-        0
-    } else {
-        let [names, details] = panel_areas(content);
-        let selected = list
-            .selected()
-            .and_then(|index| results.rows.get(index))
-            .copied();
-        let rows = draw_contexts(
-            frame,
-            picker,
-            results,
-            list,
-            names,
-            (mode == Mode::Search).then_some(query),
-        );
-        if !details.is_empty() {
-            if matches!(selected, Some(Row::Group { .. })) {
-                frame.render_widget(
-                    content_panel(theme, " Context details ", details.width),
-                    details,
-                );
-            } else {
-                draw_details(
-                    frame,
-                    picker,
-                    selected.and_then(Row::context),
-                    details,
-                    certificates,
-                );
-            }
-        }
-        rows
-    };
-
-    draw_footer(theme, frame, footer, picker.isolated, results.grouped());
-    page_height
-}
-
-fn draw_footer(theme: &Palette, frame: &mut Frame<'_>, area: Rect, isolated: bool, grouped: bool) {
-    let area = if area.height == 3 && area.width >= 4 {
-        let block = panel(theme, "");
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        inner
-    } else {
-        area
-    };
-    let status = if isolated { "● Session isolated" } else { "" };
-    let status_width = Line::from(status).width() as u16;
-    let [left, right] = Layout::horizontal([
-        Constraint::Length(status_width.min(area.width.saturating_sub(8))),
-        Constraint::Fill(1),
-    ])
-    .spacing(u16::from(isolated && area.width >= status_width + 10))
-    .areas(area);
-    frame.render_widget(
-        Line::styled(status, Style::default().fg(theme.success)),
-        left,
-    );
-
-    let mut keys = vec![
-        ("↑↓", " Navigate"),
-        ("Enter", " Switch"),
-        ("/", " Search"),
-        ("?", " Help"),
-        ("q", " Quit"),
-    ];
-    if grouped {
-        keys.insert(2, ("Space", " Toggle"));
-    }
-    let line = |keys: &[(&'static str, &'static str)], spacing: &'static str| {
-        let mut spans = Vec::new();
-        for (index, &(key, label)) in keys.iter().enumerate() {
-            if index > 0 {
-                spans.push(Span::raw(spacing));
-            }
-            spans.extend(shortcut(theme, key, label));
-        }
-        Line::from(spans)
-    };
-    let mut hints = line(&keys, "  ");
-    if hints.width() > usize::from(right.width) {
-        for (key, label) in &mut keys {
-            if *key != "/" && *key != "q" {
-                *label = "";
-            }
-        }
-        hints = line(&keys, " ");
-    }
-    if hints.width() > usize::from(right.width) {
-        keys.last_mut().unwrap().1 = "";
-        hints = line(&keys, " ");
-    }
-    if hints.width() > usize::from(right.width) {
-        hints = line(&[("/", " Search"), ("q", " Quit")], " ");
-    }
-    frame.render_widget(hints.right_aligned(), right);
-}
-
-fn shortcut(theme: &Palette, key: &'static str, label: &'static str) -> [Span<'static>; 2] {
-    [
-        Span::styled(
-            key,
             Style::default()
                 .fg(theme.accent)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(label, Style::default().fg(theme.text)),
-    ]
+        Span::styled(
+            concat!(" v", env!("CARGO_PKG_VERSION")),
+            Style::default().fg(theme.muted),
+        ),
+    ]);
+    let [title_area, status] = Layout::horizontal([
+        Constraint::Length(title.width() as u16 + 1),
+        Constraint::Fill(1),
+    ])
+    .areas(header);
+    frame.render_widget(title, title_area);
+    let (active, color) = picker.active.map_or_else(
+        || ("None".to_owned(), theme.muted),
+        |id| (id.name.escape_debug().to_string(), theme.success),
+    );
+    let label = "Current: ";
+    let min_value_width = if picker.active.is_some() { 1 } else { 4 };
+    let label = if usize::from(status.width) >= label.len() + min_value_width {
+        label
+    } else {
+        ""
+    };
+    let active = fit_text(&active, status.width.saturating_sub(label.len() as u16));
+    frame.render_widget(
+        Line::from(vec![
+            Span::styled(label, Style::default().fg(theme.muted)),
+            Span::styled(active, Style::default().fg(color)),
+        ])
+        .right_aligned(),
+        status,
+    );
+    draw_search(
+        theme,
+        frame,
+        search,
+        view.query,
+        format!("{}/{}", results.count, picker.contexts.len()),
+        view.confirmation.is_none(),
+    );
+    draw_divider(theme, frame, rule);
+    draw_divider(theme, frame, footer_rule);
+
+    let selected = list
+        .selected()
+        .and_then(|index| results.rows.get(index))
+        .copied();
+    let names = if view.details {
+        let [names, divider, details] = if content.width >= 44 {
+            Layout::horizontal([
+                Constraint::Fill(3),
+                Constraint::Length(1),
+                Constraint::Fill(2),
+            ])
+            .areas(content)
+        } else {
+            Layout::vertical([
+                Constraint::Fill(2),
+                Constraint::Length(u16::from(content.height >= 4)),
+                Constraint::Fill(3),
+            ])
+            .areas(content)
+        };
+        if content.width >= 44 {
+            frame.render_widget(
+                Block::new()
+                    .borders(Borders::LEFT)
+                    .border_style(Style::default().fg(theme.border)),
+                divider,
+            );
+        } else {
+            draw_divider(theme, frame, divider);
+        }
+        draw_details(
+            frame,
+            picker,
+            selected.and_then(Row::context),
+            details.inner(Margin::new(u16::from(details.width >= 12), 0)),
+            view.certificates,
+        );
+        names
+    } else {
+        content
+    };
+    let page_size = draw_contexts(frame, picker, results, list, names);
+
+    draw_shortcuts(
+        theme,
+        frame,
+        keys,
+        !view.query.is_empty(),
+        view.details,
+        matches!(results.rows.first(), Some(Row::Group { .. })),
+    );
+    if let Some(name) = view.confirmation {
+        draw_confirmation(theme, frame, name);
+    }
+    page_size
 }
 
-fn draw_search(theme: &Palette, frame: &mut Frame<'_>, area: Rect, query: &str, count: String) {
-    let area = if area.height == 3 {
-        let block = Block::bordered()
-            .border_type(BorderType::Rounded)
-            .border_style(Style::default().fg(theme.accent));
-        let inner = block.inner(area);
-        frame.render_widget(block, area);
-        inner
-    } else {
-        area
+fn draw_shortcuts(
+    theme: &Palette,
+    frame: &mut Frame<'_>,
+    area: Rect,
+    searching: bool,
+    details: bool,
+    grouped: bool,
+) {
+    let mut keys = vec![("↑↓", " Navigate"), ("Enter", " Switch")];
+    if grouped && !searching {
+        keys.push(("Space", " Fold"));
+    }
+    keys.push(("Tab", if details { " Hide details" } else { " Details" }));
+    keys.push(("Esc", if searching { " Clear" } else { " Quit" }));
+    let line = |compact: bool| {
+        let mut spans = Vec::new();
+        for (index, &(key, label)) in keys.iter().enumerate() {
+            if index != 0 {
+                spans.push(Span::raw(if compact { "  " } else { "   " }));
+            }
+            spans.push(Span::styled(key, Style::default().fg(theme.accent)));
+            if !compact || matches!(key, "Tab" | "Esc") {
+                spans.push(Span::styled(label, Style::default().fg(theme.muted)));
+            }
+        }
+        Line::from(spans)
     };
+    let full = line(false);
+    let compact = line(true);
+    let hints = if full.width() <= usize::from(area.width) {
+        full
+    } else if compact.width() <= usize::from(area.width) {
+        compact
+    } else {
+        let (key, label) = keys[keys.len() - 1];
+        Line::from(vec![
+            Span::styled(key, Style::default().fg(theme.accent)),
+            Span::styled(label, Style::default().fg(theme.muted)),
+        ])
+    };
+    frame.render_widget(hints, area);
+}
+
+fn draw_search(
+    theme: &Palette,
+    frame: &mut Frame<'_>,
+    area: Rect,
+    query: &str,
+    count: String,
+    cursor: bool,
+) {
     let [prefix, input, total] = Layout::horizontal([
         Constraint::Length(2),
         Constraint::Fill(1),
-        Constraint::Length(count.len() as u16 + 1),
+        Constraint::Length((count.len() as u16 + 1).min(area.width.saturating_sub(4))),
     ])
     .areas(area);
     frame.render_widget(
-        Line::styled("/ ", Style::default().fg(theme.accent)),
+        Line::styled("❯ ", Style::default().fg(theme.accent)),
         prefix,
     );
     frame.render_widget(
@@ -740,16 +778,11 @@ fn draw_search(theme: &Palette, frame: &mut Frame<'_>, area: Rect, query: &str, 
     let width = text.width();
     let visible = input.width.saturating_sub(1);
     let offset = width.saturating_sub(usize::from(visible));
-    let label = if query.is_empty() {
-        Span::styled("Search contexts...", Style::default().fg(theme.muted))
-    } else {
-        text
-    };
     frame.render_widget(
-        Paragraph::new(Line::from(label)).scroll((0, offset.min(usize::from(u16::MAX)) as u16)),
+        Paragraph::new(Line::from(text)).scroll((0, offset.min(usize::from(u16::MAX)) as u16)),
         input,
     );
-    if !input.is_empty() {
+    if cursor && !input.is_empty() {
         frame.set_cursor_position((input.x + width.min(usize::from(visible)) as u16, input.y));
     }
 }
@@ -760,205 +793,187 @@ fn draw_contexts(
     results: &Results<'_>,
     list: &mut ListState,
     area: Rect,
-    query: Option<&str>,
 ) -> u16 {
     let theme = picker.theme;
-    let block = content_panel(theme, " Contexts ", area.width);
-    let mut inner = block.inner(area);
-    frame.render_widget(block, area);
-    if let Some(query) = query {
-        let height = if inner.height >= 6 && inner.width >= 8 {
-            3
-        } else {
-            1
-        };
-        let [search, rows] =
-            Layout::vertical([Constraint::Length(height), Constraint::Fill(1)]).areas(inner);
-        draw_search(
-            theme,
-            frame,
-            search,
-            query,
-            format!("{}/{}", results.count, picker.contexts.len()),
-        );
-        inner = rows;
-    }
-    let rows = if inner.height >= 3 {
-        let [rows, divider, count] = Layout::vertical([
-            Constraint::Fill(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-        ])
-        .areas(inner);
-        draw_divider(theme, frame, divider);
-        frame.render_widget(
-            Line::styled(
-                format!(
-                    "{} contexts · {} clusters",
-                    picker.contexts.len(),
-                    picker.cluster_count
-                ),
-                Style::default().fg(theme.muted),
-            ),
-            count,
-        );
-        rows
-    } else {
-        inner
-    };
     if results.rows.is_empty() {
         frame.render_widget(
             Line::styled("No matching contexts", Style::default().fg(theme.muted)),
-            rows,
+            area,
         );
-        return rows.height;
+        *list.offset_mut() = 0;
+        return area.height;
     }
 
-    let grouped = results.grouped();
     let mut names = HashSet::new();
-    let duplicate_names: HashSet<_> = picker
+    let duplicates: HashSet<_> = picker
         .contexts
         .iter()
         .map(|context| context.id.name.as_str())
         .filter(|name| !names.insert(*name))
         .collect();
     let mut positions = Vec::with_capacity(results.rows.len());
-    let mut entries = Vec::new();
     let mut items = Vec::new();
-    let group_gaps = results.rows[1..]
-        .iter()
-        .filter(|row| matches!(row, Row::Group { .. }))
-        .count();
-    let space_groups = results.rows.len() + group_gaps <= usize::from(rows.height);
     for (index, entry) in results.rows.iter().enumerate() {
-        if index > 0 && space_groups && matches!(entry, Row::Group { .. }) {
-            entries.push(None);
+        if index > 0 && matches!(entry, Row::Group { .. }) {
             items.push(ListItem::new(""));
         }
         positions.push(items.len());
-        entries.push(Some((index, entry)));
         let selected = list.selected() == Some(index);
-        let accent = Style::default().fg(theme.accent);
-        let marker = Span::styled(if selected { "▎" } else { " " }, accent);
-        let pointer = Span::styled(if selected { "❯ " } else { "  " }, accent);
         let spans = match entry {
             Row::Group {
+                index,
                 name,
                 automatic,
                 expanded,
-                ..
+                count,
             } => {
-                let color = theme.group_color(name, *automatic);
-                vec![
-                    marker,
-                    pointer,
-                    Span::styled(
-                        if *expanded { "▾ " } else { "▸ " },
-                        Style::default().fg(color),
-                    ),
-                    Span::styled(
-                        name.escape_debug().to_string(),
-                        Style::default().fg(color).add_modifier(Modifier::BOLD),
-                    ),
-                ]
+                let style = Style::default()
+                    .fg(theme.group_color(name, *automatic))
+                    .add_modifier(Modifier::BOLD);
+                let mut spans = vec![Span::styled(if *expanded { "▾ " } else { "▸ " }, style)];
+                spans.extend(highlighted_name(
+                    name,
+                    results.group_matches.get(index),
+                    style,
+                    style.fg(theme.accent).add_modifier(Modifier::UNDERLINED),
+                ));
+                if !expanded {
+                    spans.push(Span::styled(
+                        format!(" ({count})"),
+                        Style::default().fg(theme.muted),
+                    ));
+                }
+                spans
             }
-            Row::Context(context) => vec![
-                marker,
-                Span::raw(if grouped { "  " } else { "" }),
-                pointer,
-                Span::styled(
-                    if duplicate_names.contains(context.id.name.as_str()) {
-                        let source = context
-                            .id
-                            .source
-                            .file_name()
-                            .unwrap_or(context.id.source.as_os_str());
-                        format!(
-                            "{} · {}",
-                            context.id.name.escape_debug(),
-                            source.to_string_lossy().escape_debug()
-                        )
-                    } else {
-                        context.id.name.escape_debug().to_string()
-                    },
-                    Style::default().fg(theme.text),
-                ),
-            ],
+            Row::Context(context, group) => {
+                let active = picker.active == Some(&context.id);
+                let style = if active {
+                    Style::default()
+                        .fg(theme.success)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(theme.text)
+                };
+                let marker = match (selected, active) {
+                    (true, _) => "› ",
+                    (false, true) => "✓ ",
+                    _ => "  ",
+                };
+                let mut spans = vec![
+                    Span::raw(if group.is_some() { "  " } else { "" }),
+                    Span::styled(marker, style),
+                ];
+                let name = &context.id.name;
+                spans.extend(highlighted_name(
+                    name,
+                    results.context_matches.get(&context.id),
+                    style,
+                    style.fg(theme.accent),
+                ));
+                if duplicates.contains(name.as_str()) {
+                    let source = context
+                        .id
+                        .source
+                        .file_name()
+                        .unwrap_or(context.id.source.as_os_str());
+                    spans.push(Span::styled(
+                        format!(" · {}", source.to_string_lossy().escape_debug()),
+                        Style::default().fg(theme.muted),
+                    ));
+                }
+                spans
+            }
         };
         items.push(ListItem::new(Line::from(spans)));
     }
-    let mark_width = if grouped {
-        (picker.contexts.len().to_string().len() as u16 + 2).min(rows.width.saturating_sub(6))
-    } else if rows.width >= 6 {
-        3
-    } else {
-        0
-    };
-    let [rows, marks] =
-        Layout::horizontal([Constraint::Fill(1), Constraint::Length(mark_width)]).areas(rows);
-    let max_offset = items.len().saturating_sub(usize::from(rows.height));
     let mut visual = ListState::default()
         .with_offset(
-            positions
-                .get(list.offset())
-                .copied()
-                .unwrap_or(0)
-                .min(max_offset),
+            list.offset()
+                .min(items.len().saturating_sub(usize::from(area.height))),
         )
         .with_selected(
             list.selected()
                 .and_then(|index| positions.get(index).copied()),
         );
     frame.render_stateful_widget(
-        List::new(items).highlight_style(
-            Style::default()
-                .bg(theme.surface)
-                .add_modifier(Modifier::BOLD),
-        ),
-        rows,
+        List::new(items).highlight_style(Style::default().bg(theme.surface)),
+        area,
         &mut visual,
     );
-    let visible = entries
+    *list.offset_mut() = visual.offset();
+    let bottom = visual.offset() + usize::from(area.height);
+    positions
         .iter()
-        .skip(visual.offset())
-        .take(usize::from(rows.height));
-    *list.offset_mut() = entries
-        .iter()
-        .skip(visual.offset())
-        .flatten()
-        .next()
-        .map_or(0, |(index, _)| *index);
-    let mut page_size = rows.height;
-    for (line, entry) in visible.enumerate() {
-        let Some((index, entry)) = entry else {
-            page_size = page_size.saturating_sub(1);
-            continue;
-        };
-        let (mark, color) = match entry {
-            Row::Group { count, .. } => (format!("{count} "), theme.muted),
-            Row::Context(context) if picker.active.is_some_and(|(id, _)| id == &context.id) => {
-                (" ✓ ".into(), theme.success)
+        .filter(|&&position| (visual.offset()..bottom).contains(&position))
+        .count() as u16
+}
+
+fn highlighted_name(
+    name: &str,
+    found: Option<&SearchMatch>,
+    regular: Style,
+    matched: Style,
+) -> Vec<Span<'static>> {
+    let Some(found) = found.filter(|found| !found.indices.is_empty()) else {
+        return vec![Span::styled(name.escape_debug().to_string(), regular)];
+    };
+    let text = Span::raw(name);
+    let mut spans = Vec::new();
+    let mut run_start = 0;
+    let mut run_style = regular;
+    let mut end = 0;
+    let mut index = 0;
+    let mut matches = found.indices.iter().copied().peekable();
+    let mut set_style = |start, style| {
+        if style != run_style {
+            if run_start < start {
+                spans.push(Span::styled(
+                    name[run_start..start].escape_debug().to_string(),
+                    run_style,
+                ));
             }
-            Row::Context(_) => (String::new(), theme.text),
-        };
-        let mut style = Style::default().fg(color);
-        if list.selected() == Some(*index) {
-            style = style.bg(theme.surface);
+            run_start = start;
+            run_style = style;
         }
-        let y = marks.y + line as u16;
-        frame.render_widget(
-            Line::styled(mark, style).right_aligned(),
-            Rect::new(marks.x, y, marks.width, 1),
-        );
+    };
+    for grapheme in text.styled_graphemes(regular) {
+        let symbol = grapheme.symbol;
+        let start = symbol.as_ptr() as usize - name.as_ptr() as usize;
+        if end < start {
+            // Ratatui omits control characters from the grapheme iterator.
+            index += nucleo_matcher::chars::graphemes(&name[end..start]).count();
+            set_style(end, regular);
+        }
+        end = start + symbol.len();
+        let range = if found.byte_offsets {
+            start..end
+        } else {
+            index..index + 1
+        };
+        while matches.next_if(|i| (*i as usize) < range.start).is_some() {}
+        let style = if matches.next_if(|i| (*i as usize) < range.end).is_some() {
+            matched
+        } else {
+            regular
+        };
+        index += 1;
+        set_style(start, style);
     }
-    page_size
+    if end < name.len() {
+        set_style(end, regular);
+    }
+    spans.push(Span::styled(
+        name[run_start..].escape_debug().to_string(),
+        run_style,
+    ));
+    spans
 }
 
 fn draw_divider(theme: &Palette, frame: &mut Frame<'_>, area: Rect) {
     frame.render_widget(
         Block::new()
             .borders(Borders::TOP)
-            .border_style(Style::default().fg(theme.surface)),
+            .border_style(Style::default().fg(theme.border)),
         area,
     );
 }
@@ -971,55 +986,27 @@ fn draw_details(
     certificates: [Status; 3],
 ) {
     let theme = picker.theme;
-    let block = content_panel(theme, " Context details ", area.width);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    if area.is_empty() {
+        return;
+    }
     let Some(context) = selected else {
         frame.render_widget(
             Line::styled("No context selected", Style::default().fg(theme.muted)),
-            inner,
+            area,
         );
         return;
     };
-    let active = picker.active.is_some_and(|(id, _)| id == &context.id);
-    let status = if active {
-        "✓ Current context"
-    } else {
-        "Not active"
-    };
-    let status_color = if active { theme.success } else { theme.muted };
+    let [title, body] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
     let name = context.id.name.escape_debug().to_string();
-    let status_width = Line::from(status).width() as u16;
-    let stacked = inner.height >= 2
-        && Span::raw(name.as_str()).width() + usize::from(status_width) + 1
-            > usize::from(inner.width);
-    let title_height = 1 + u16::from(stacked);
-    let [title, body] =
-        Layout::vertical([Constraint::Length(title_height), Constraint::Fill(1)]).areas(inner);
-    let [name_area, status_area] = if stacked {
-        Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).areas(title)
-    } else {
-        Layout::horizontal([
-            Constraint::Fill(1),
-            Constraint::Length(status_width.min(title.width.saturating_sub(2))),
-        ])
-        .spacing(1)
-        .areas(title)
-    };
+    let active = picker.active == Some(&context.id);
     frame.render_widget(
         Line::styled(
-            fit_text(&name, name_area.width, false),
-            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+            fit_text(&name, title.width),
+            Style::default()
+                .fg(if active { theme.success } else { theme.text })
+                .add_modifier(Modifier::BOLD),
         ),
-        name_area,
-    );
-    frame.render_widget(
-        Line::styled(
-            fit_text(status, status_area.width, false),
-            Style::default().fg(status_color),
-        )
-        .right_aligned(),
-        status_area,
+        title,
     );
 
     let resolved = match picker.config.resolve(&context.id) {
@@ -1050,110 +1037,97 @@ fn draw_details(
         .and_then(|entry| entry.auth_info.as_ref())
         .map_or("Not configured", authentication);
 
-    let gap = if body.width >= 3 { 2 } else { 0 };
-    let [labels, values] = Layout::horizontal([
-        Constraint::Length(18.min((body.width - gap) / 2)),
-        Constraint::Fill(1),
-    ])
-    .spacing(gap)
-    .areas(body);
+    let fields = [
+        (Some("CONTEXT"), "Cluster"),
+        (None, "API Server"),
+        (None, "Namespace"),
+        (None, "Source"),
+        (Some("AUTHENTICATION"), "User"),
+        (None, "Authentication"),
+        (Some("CERTIFICATES"), "Cluster CA"),
+        (None, "OIDC CA"),
+        (None, "Client certificate"),
+    ];
+    let label_width = fields
+        .iter()
+        .map(|&(_, label)| Span::raw(label).width() as u16)
+        .max()
+        .unwrap_or_default();
+    let value_offset = label_width + 2;
+    let column_width = body.width.saturating_sub(value_offset);
+    // Keep the common status label readable on one line in the value column.
+    let stacked = usize::from(column_width) < Span::raw("Not configured").width();
+    let (value_x, value_width) = if stacked {
+        (body.x, body.width)
+    } else {
+        (body.x + value_offset, column_width)
+    };
     let home = std::env::var_os("HOME");
     let source = display_path(
         &context.id.source,
         home.as_deref().map(std::path::Path::new),
-        values.width,
     );
-    let fields = [
-        (
-            Some("IDENTITY"),
-            "Source",
-            Line::styled(source, Style::default().fg(theme.sky)),
+    let values = [
+        Line::styled(
+            resolved.cluster.name.escape_debug().to_string(),
+            Style::default().fg(theme.text),
         ),
-        (
-            Some("CLUSTER"),
-            "Cluster",
-            Line::styled(
-                resolved.cluster.name.escape_debug().to_string(),
-                Style::default().fg(theme.text),
-            ),
+        Line::styled(server, Style::default().fg(server_color)),
+        Line::styled(
+            definition
+                .namespace
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .unwrap_or("default")
+                .escape_debug()
+                .to_string(),
+            Style::default().fg(theme.text),
         ),
-        (
-            None,
-            "API Server",
-            Line::styled(
-                fit_text(&server, values.width, false),
-                Style::default().fg(server_color),
-            ),
+        Line::styled(source, Style::default().fg(theme.sky)),
+        resolved.user.map_or_else(
+            || Line::styled("Not configured", Style::default().fg(theme.muted)),
+            |user| {
+                Line::styled(
+                    user.name.escape_debug().to_string(),
+                    Style::default().fg(theme.text),
+                )
+            },
         ),
-        (
-            None,
-            "Namespace",
-            Line::styled(
-                definition
-                    .namespace
-                    .as_deref()
-                    .filter(|name| !name.is_empty())
-                    .unwrap_or("default")
-                    .escape_debug()
-                    .to_string(),
-                Style::default().fg(theme.text),
-            ),
+        Line::styled(
+            auth,
+            Style::default().fg(if auth == "Not configured" {
+                theme.muted
+            } else {
+                theme.text
+            }),
         ),
-        (
-            Some("AUTHENTICATION"),
-            "User",
-            resolved.user.map_or_else(
-                || Line::styled("Not configured", Style::default().fg(theme.muted)),
-                |user| {
-                    Line::styled(
-                        user.name.escape_debug().to_string(),
-                        Style::default().fg(theme.text),
-                    )
-                },
-            ),
-        ),
-        (
-            None,
-            "Auth",
-            Line::styled(
-                auth,
-                Style::default().fg(if auth == "Not configured" {
-                    theme.muted
-                } else {
-                    theme.text
-                }),
-            ),
-        ),
-        (
-            Some("CERTIFICATES"),
-            "Cluster CA",
-            certificate_line(theme, certificates[0], values.width),
-        ),
-        (
-            None,
-            "OIDC CA",
-            certificate_line(theme, certificates[1], values.width),
-        ),
-        (
-            None,
-            "Client certificate",
-            certificate_line(theme, certificates[2], values.width),
-        ),
-    ];
+        certificate_line(theme, certificates[0], value_width),
+        certificate_line(theme, certificates[1], value_width),
+        certificate_line(theme, certificates[2], value_width),
+    ]
+    .map(|line| {
+        let paragraph = Paragraph::new(line).wrap(Wrap { trim: true });
+        let lines = paragraph.line_count(value_width).max(1);
+        (paragraph, lines)
+    });
+
     let sections = fields
         .iter()
-        .filter(|(section, _, _)| section.is_some())
+        .filter(|(section, _)| section.is_some())
         .count();
     let height = usize::from(body.height);
-    let headings = height >= fields.len() + sections;
-    let rules = height >= fields.len() + 2 * sections;
+    let label_rows = fields.len() * usize::from(stacked);
+    let natural_rows = label_rows + values.iter().map(|(_, rows)| rows).sum::<usize>();
+    let headings = height >= natural_rows + sections;
+    let spacing = height >= natural_rows + 2 * sections;
+    // Leave room for at least one line per field when the panel is short.
+    let mut extra = height.saturating_sub(
+        label_rows + fields.len() + sections * (usize::from(headings) + usize::from(spacing)),
+    );
     let mut y = body.y;
-    for (section, label, value) in fields {
+    for ((section, label), (value, rows)) in fields.into_iter().zip(values) {
         if let Some(section) = section.filter(|_| headings) {
-            if rules {
-                draw_divider(theme, frame, Rect::new(body.x, y, body.width, 1));
-                y += 1;
-            }
+            y += u16::from(spacing);
             frame.render_widget(
                 Line::styled(
                     section,
@@ -1169,38 +1143,34 @@ fn draw_details(
             break;
         }
         frame.render_widget(
-            Line::styled(label, Style::default().fg(theme.detail_label)),
-            Rect::new(labels.x, y, labels.width, 1),
+            Line::styled(
+                label,
+                Style::default()
+                    .fg(theme.detail_label)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Rect::new(body.x, y, if stacked { body.width } else { label_width }, 1),
         );
-        frame.render_widget(value, Rect::new(values.x, y, values.width, 1));
-        y += 1;
+        y += u16::from(stacked);
+        let rows = rows.min(extra + 1).min(usize::from(body.bottom() - y));
+        frame.render_widget(value, Rect::new(value_x, y, value_width, rows as u16));
+        y += rows as u16;
+        extra -= rows.saturating_sub(1);
     }
 }
 
-fn display_path(path: &std::path::Path, home: Option<&std::path::Path>, width: u16) -> String {
+fn display_path(path: &std::path::Path, home: Option<&std::path::Path>) -> String {
     let relative = home
         .filter(|home| home.is_absolute())
         .and_then(|home| path.strip_prefix(home).ok());
-    let display = match relative {
+    match relative {
         Some(path) if path.as_os_str().is_empty() => "~".into(),
         Some(path) => format!("~/{}", path.to_string_lossy().escape_debug()),
         None => path.to_string_lossy().escape_debug().to_string(),
-    };
-    if Span::raw(display.as_str()).width() <= usize::from(width) {
-        return display;
     }
-    if relative.is_some()
-        && let Some(file) = path.file_name()
-    {
-        let shortened = format!("~/…/{}", file.to_string_lossy().escape_debug());
-        if Span::raw(shortened.as_str()).width() <= usize::from(width) {
-            return shortened;
-        }
-    }
-    fit_text(&display, width, true)
 }
 
-fn fit_text(text: &str, width: u16, keep_end: bool) -> String {
+fn fit_text(text: &str, width: u16) -> String {
     if Span::raw(text).width() <= usize::from(width) {
         return text.to_owned();
     }
@@ -1208,13 +1178,8 @@ fn fit_text(text: &str, width: u16, keep_end: bool) -> String {
         return String::new();
     }
     let mut available = usize::from(width - 1);
-    let mut chars = text.chars();
     let mut kept = String::new();
-    while let Some(character) = if keep_end {
-        chars.next_back()
-    } else {
-        chars.next()
-    } {
+    for character in text.chars() {
         let size = Span::raw(character.encode_utf8(&mut [0; 4]) as &str).width();
         if size > available {
             break;
@@ -1222,11 +1187,7 @@ fn fit_text(text: &str, width: u16, keep_end: bool) -> String {
         available -= size;
         kept.push(character);
     }
-    if keep_end {
-        format!("…{}", kept.chars().rev().collect::<String>())
-    } else {
-        format!("{kept}…")
-    }
+    format!("{kept}…")
 }
 
 fn certificate_line(theme: &Palette, status: Status, width: u16) -> Line<'static> {
@@ -1248,6 +1209,18 @@ fn certificate_line(theme: &Palette, status: Status, width: u16) -> Line<'static
         Status::NotConfigured => ("Not configured".into(), theme.muted),
         Status::NotYetValid => ("Not yet valid".into(), theme.muted),
         Status::Unknown => ("Unknown".into(), theme.muted),
+    };
+    let label = if Span::raw(&label).width() > usize::from(width) {
+        match status {
+            Status::Valid(seconds) => format!("✓ {} left", duration_label(seconds, true)),
+            Status::ExpiresSoon(seconds) => format!("! {} left", duration_label(seconds, true)),
+            Status::Expired(0..=59) => "✕ Expired".into(),
+            Status::Expired(seconds) => format!("✕ {} ago", duration_label(seconds, true)),
+            Status::NotConfigured => "N/A".into(),
+            _ => label,
+        }
+    } else {
+        label
     };
     Line::styled(label, Style::default().fg(color))
 }
@@ -1308,124 +1281,319 @@ fn authentication(user: &kube::config::AuthInfo) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use std::env;
-
     use ratatui::Terminal;
     use ratatui::backend::{Backend, TestBackend};
+    use ratatui::buffer::Buffer;
 
     use super::*;
-    use crate::theme::MOCHA;
+    use crate::theme::{MOCHA, Theme};
+
+    fn fixture_sources() -> Sources {
+        let sources =
+            std::env::join_paths(["tests/fixtures/a.yaml", "tests/fixtures/b.yaml"]).unwrap();
+        Sources::load(&sources).unwrap()
+    }
+
+    fn test_terminal(width: u16, height: u16) -> Terminal<TestBackend> {
+        Terminal::new(TestBackend::new(width, height)).unwrap()
+    }
+
+    fn lines(buffer: &Buffer) -> Vec<String> {
+        buffer
+            .content()
+            .chunks(usize::from(buffer.area.width))
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect()
+    }
 
     #[test]
-    fn picker_marks_only_the_active_source_for_duplicate_names() {
-        let sources = env::join_paths(["tests/fixtures/a.yaml", "tests/fixtures/b.yaml"]).unwrap();
-        let config = Sources::load(&sources).unwrap();
+    fn empty_search_shows_only_the_prompt_and_positions_the_cursor() {
+        let mut terminal = test_terminal(24, 1);
+        let frame = terminal
+            .draw(|frame| draw_search(&MOCHA, frame, frame.area(), "", "3/3".into(), true))
+            .unwrap();
+        assert_eq!(lines(frame.buffer), ["❯                    3/3"]);
+        let cursor = terminal.backend_mut().get_cursor_position().unwrap();
+        assert_eq!((cursor.x, cursor.y), (2, 0));
+    }
+
+    #[test]
+    fn picker_aligns_shared_markers_and_highlights_the_active_source() {
+        let config = fixture_sources();
         let contexts = config.contexts();
         let picker = Picker {
             theme: &MOCHA,
             contexts: &contexts,
             config: &config,
-            active: Some((&contexts[1].id, "default")),
-            isolated: true,
-            cluster_count: 2,
+            active: Some(&contexts[1].id),
         };
-        let matches: Vec<_> = contexts.iter().collect();
-        let results = Results::new(&matches, &[], &HashSet::new(), false);
-        let mut list = ListState::default().with_selected(Some(0));
-        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
-        let frame = terminal
-            .draw(|frame| {
-                draw(
-                    frame,
-                    &picker,
-                    "",
-                    &results,
-                    &mut list,
-                    Mode::Browse,
-                    [Status::Unknown; 3],
+        let mut matcher = Matcher::new(Config::DEFAULT);
+        let results = Results::new(&contexts, &[], &HashSet::new(), "DV", &mut matcher);
+        let mut terminal = test_terminal(80, 20);
+        for selected in [0, 1] {
+            let frame = terminal
+                .draw(|frame| {
+                    draw(
+                        frame,
+                        &picker,
+                        &results,
+                        &mut ListState::default().with_selected(Some(selected)),
+                        View {
+                            query: "DV",
+                            details: false,
+                            confirmation: None,
+                            certificates: [Status::Unknown; 3],
+                        },
+                    );
+                })
+                .unwrap();
+            let rows = lines(frame.buffer);
+            for (index, source) in ["a.yaml", "b.yaml"].iter().enumerate() {
+                let (y, row) = rows
+                    .iter()
+                    .enumerate()
+                    .find(|(_, line)| line.contains(source))
+                    .unwrap();
+                let cell = |x| frame.buffer.cell((x, y as u16)).unwrap();
+                assert_eq!(row.chars().position(|ch| ch == 'd'), Some(3));
+                assert_eq!(
+                    cell(1).symbol(),
+                    if selected == index {
+                        "›"
+                    } else if index == 1 {
+                        "✓"
+                    } else {
+                        " "
+                    }
                 );
-            })
-            .unwrap();
-        let rows: Vec<String> = frame
-            .buffer
-            .content()
-            .chunks(100)
-            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
-            .collect();
-        let first = rows
-            .iter()
-            .find(|row| row.contains("dev · a.yaml"))
-            .unwrap();
-        let second = rows
-            .iter()
-            .find(|row| row.contains("dev · b.yaml"))
-            .unwrap();
-        assert!(first.contains('▎') && first.contains('❯') && !first.contains('✓'));
-        assert!(second.contains('✓') && !second.contains('❯'));
-        let columns = [first, second].map(|row| row[..row.find("dev ·").unwrap()].chars().count());
-        assert_eq!(columns[0], columns[1]);
-        let buffer = frame.buffer;
-        let marker = buffer.cell((5, 4)).unwrap();
-        assert_eq!((marker.fg, marker.bg), (MOCHA.accent, MOCHA.surface));
-        assert_eq!(buffer.cell((columns[0] as u16, 4)).unwrap().fg, MOCHA.text);
-
-        list.select(Some(1));
-        let frame = terminal
-            .draw(|frame| {
-                draw(
-                    frame,
-                    &picker,
-                    "",
-                    &results,
-                    &mut list,
-                    Mode::Browse,
-                    [Status::Unknown; 3],
+                let color = if index == 1 {
+                    MOCHA.success
+                } else {
+                    MOCHA.text
+                };
+                assert_eq!(cell(1).fg, color);
+                assert_eq!(cell(3).fg, MOCHA.accent);
+                assert_eq!(cell(4).fg, color);
+                assert_eq!(cell(5).fg, MOCHA.accent);
+                assert_eq!(cell(5).modifier.contains(Modifier::BOLD), index == 1);
+                assert_eq!(
+                    cell(78).bg,
+                    if selected == index {
+                        MOCHA.surface
+                    } else {
+                        MOCHA.background
+                    }
                 );
-            })
-            .unwrap();
-        for (y, symbol) in [(4, " "), (5, "▎")] {
-            assert_eq!(frame.buffer.cell((5, y)).unwrap().symbol(), symbol);
-            assert_eq!(
-                frame.buffer.cell((columns[0] as u16, y)).unwrap().symbol(),
-                "d"
-            );
+            }
         }
     }
 
     #[test]
     fn fuzzy_search_matches_skipped_letters_and_ranks_duplicate_names_stably() {
-        let sources = env::join_paths(["tests/fixtures/a.yaml", "tests/fixtures/b.yaml"]).unwrap();
-        let mut contexts = Sources::load(&sources).unwrap().contexts();
+        let config = fixture_sources();
+        let mut contexts = config.contexts();
         let mut matcher = Matcher::new(Config::DEFAULT);
-        let matches = search_contexts(&contexts, "STG", &mut matcher);
-        assert_eq!(matches.len(), 1);
-        assert_eq!(matches[0].id.name, "staging");
-        assert!(search_contexts(&contexts, "zzz", &mut matcher).is_empty());
+        let collapsed = HashSet::new();
+        let matches = Results::new(&contexts, &[], &collapsed, "STG", &mut matcher);
+        assert_eq!(matches.count, 1);
+        let context = matches.rows[0].context().unwrap();
+        assert_eq!(context.id.name, "staging");
+        assert_eq!(matches.context_matches[&context.id].indices, [0, 1, 3]);
+        assert_eq!(
+            Results::new(&contexts, &[], &collapsed, "zzz", &mut matcher).count,
+            0
+        );
 
         let mut lower_ranked = contexts.pop().unwrap();
-        assert_eq!(lower_ranked.id.name, "staging");
         lower_ranked.id.name = "de-v".into();
         contexts.insert(0, lower_ranked);
-        let matches = search_contexts(&contexts, "DEV", &mut matcher);
+        let matches = Results::new(&contexts, &[], &collapsed, "DEV", &mut matcher);
         assert_eq!(
             matches
+                .rows
                 .iter()
+                .filter_map(|row| row.context())
                 .map(|context| &context.id)
                 .collect::<Vec<_>>(),
-            [&contexts[1].id, &contexts[2].id, &contexts[0].id]
+            [&contexts[1].id, &contexts[2].id, &contexts[0].id],
+        );
+
+        contexts[0].id.name = "監e\u{301}-視".into();
+        let matches = Results::new(&contexts, &[], &collapsed, "監視", &mut matcher);
+        let spans = highlighted_name(
+            &contexts[0].id.name,
+            matches.context_matches.get(&contexts[0].id),
+            Style::default(),
+            Style::default().fg(MOCHA.accent),
+        );
+        assert_eq!(
+            spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>(),
+            r"監e\u{301}-視"
+        );
+        assert_eq!(
+            spans
+                .iter()
+                .filter(|span| span.style.fg == Some(MOCHA.accent))
+                .map(|span| span.content.as_ref())
+                .collect::<String>(),
+            "監視"
+        );
+
+        contexts[0].id.name = "e\u{301}-dev".into();
+        let matches = Results::new(&contexts, &[], &collapsed, "e-", &mut matcher);
+        let spans = highlighted_name(
+            &contexts[0].id.name,
+            matches.context_matches.get(&contexts[0].id),
+            Style::default(),
+            Style::default().fg(MOCHA.accent),
+        );
+        assert_eq!(
+            spans
+                .iter()
+                .filter(|span| span.style.fg == Some(MOCHA.accent))
+                .map(|span| span.content.as_ref())
+                .collect::<String>(),
+            r"e\u{301}-"
         );
     }
 
     #[test]
-    fn grouped_search_expands_results_without_changing_collapse_or_unique_counts() {
-        let sources = env::join_paths(["tests/fixtures/a.yaml", "tests/fixtures/b.yaml"]).unwrap();
-        let contexts = Sources::load(&sources).unwrap().contexts();
-        let matches: Vec<_> = contexts.iter().collect();
+    fn matching_group_names_include_members_without_duplicating_search_results() {
+        let config = fixture_sources();
+        let mut contexts = config.contexts();
+        contexts[0].id.name = "de-v".into();
+        let groups = [
+            ContextGroup {
+                name: "Backend",
+                automatic: false,
+                contexts: vec![&contexts[1], &contexts[2]],
+            },
+            ContextGroup {
+                name: "DEV Platform",
+                automatic: false,
+                contexts: vec![&contexts[2], &contexts[0], &contexts[1]],
+            },
+            ContextGroup {
+                name: "Platform Apps",
+                automatic: false,
+                contexts: vec![&contexts[0], &contexts[2]],
+            },
+        ];
+        let ids = |results: &Results<'_>| {
+            results
+                .rows
+                .iter()
+                .filter_map(|row| {
+                    row.context()
+                        .map(|context| (row.group().unwrap(), context.id.clone()))
+                })
+                .collect::<Vec<_>>()
+        };
+        let collapsed = HashSet::from([1, 2]);
+        let mut matcher = Matcher::new(Config::DEFAULT);
+        assert_eq!(
+            Results::new(&contexts, &groups, &collapsed, "PLTF staging", &mut matcher).count,
+            0
+        );
+        let by_group = Results::new(&contexts, &groups, &collapsed, "PLTF", &mut matcher);
+        assert_eq!(by_group.count, 3);
+        assert!(by_group.context_matches.is_empty());
+        assert_eq!(
+            ids(&by_group),
+            [
+                (1, contexts[2].id.clone()),
+                (1, contexts[0].id.clone()),
+                (1, contexts[1].id.clone()),
+                (2, contexts[0].id.clone()),
+                (2, contexts[2].id.clone()),
+            ]
+        );
+        assert!(by_group.rows.iter().all(|row| !matches!(
+            row,
+            Row::Group {
+                expanded: false,
+                ..
+            }
+        )));
+
+        let overlap = Results::new(&contexts, &groups, &collapsed, "DEV", &mut matcher);
+        assert_eq!(overlap.count, 3);
+        assert_eq!(
+            ids(&overlap),
+            [
+                (0, contexts[1].id.clone()),
+                (1, contexts[1].id.clone()),
+                (1, contexts[0].id.clone()),
+                (1, contexts[2].id.clone()),
+                (2, contexts[0].id.clone()),
+            ]
+        );
+        assert_eq!(overlap.group_matches[&1].indices, [0, 1, 2]);
+
+        let picker = Picker {
+            theme: &MOCHA,
+            contexts: &contexts,
+            config: &config,
+            active: None,
+        };
+        let mut terminal = test_terminal(80, 20);
+        let frame = terminal
+            .draw(|frame| {
+                draw_contexts(
+                    frame,
+                    &picker,
+                    &overlap,
+                    &mut ListState::default(),
+                    frame.area(),
+                );
+            })
+            .unwrap();
+        let rows = lines(frame.buffer);
+        let group = rows
+            .iter()
+            .position(|row| row.starts_with("▾ DEV Platform"))
+            .unwrap() as u16;
+        let matched = frame.buffer.cell((2, group)).unwrap();
+        assert_eq!(matched.fg, MOCHA.accent);
+        assert!(matched.modifier.contains(Modifier::UNDERLINED));
+        let unmatched = frame.buffer.cell((6, group)).unwrap();
+        assert_eq!(unmatched.fg, MOCHA.group_color("DEV Platform", false));
+        assert!(!unmatched.modifier.contains(Modifier::UNDERLINED));
+        assert_eq!(frame.buffer.cell((4, group + 1)).unwrap().fg, MOCHA.accent);
+        assert_eq!(frame.buffer.cell((4, group + 3)).unwrap().fg, MOCHA.text);
+
+        let cleared = Results::new(&contexts, &groups, &collapsed, "", &mut matcher);
+        assert!(matches!(
+            cleared.rows[3..],
+            [
+                Row::Group {
+                    index: 1,
+                    expanded: false,
+                    count: 3,
+                    ..
+                },
+                Row::Group {
+                    index: 2,
+                    expanded: false,
+                    count: 2,
+                    ..
+                },
+            ]
+        ));
+    }
+
+    #[test]
+    fn grouped_search_preserves_selected_identity_and_restores_collapsed_groups() {
+        let config = fixture_sources();
+        let contexts = config.contexts();
         let groups = [
             ContextGroup {
                 name: "all",
                 automatic: false,
-                contexts: matches.clone(),
+                contexts: contexts.iter().collect(),
             },
             ContextGroup {
                 name: "also dev",
@@ -1434,27 +1602,8 @@ mod tests {
             },
         ];
         let collapsed = HashSet::from([0, 1]);
-        let browse = Results::new(&matches, &groups, &collapsed, false);
-        assert_eq!(browse.count, 3);
-        assert!(matches!(
-            browse.rows.as_slice(),
-            [
-                Row::Group {
-                    name: "all",
-                    count: 3,
-                    expanded: false,
-                    ..
-                },
-                Row::Group {
-                    name: "also dev",
-                    count: 1,
-                    expanded: false,
-                    ..
-                }
-            ]
-        ));
-
-        let found = Results::new(&[&contexts[1], &contexts[0]], &groups, &collapsed, true);
+        let mut matcher = Matcher::new(Config::DEFAULT);
+        let found = Results::new(&contexts, &groups, &collapsed, "DEV", &mut matcher);
         assert_eq!(found.count, 2);
         assert_eq!(
             found
@@ -1463,153 +1612,394 @@ mod tests {
                 .filter_map(|row| row.context())
                 .map(|context| &context.id)
                 .collect::<Vec<_>>(),
-            [&contexts[1].id, &contexts[0].id, &contexts[1].id]
+            [&contexts[0].id, &contexts[1].id, &contexts[1].id]
         );
-        assert!(Results::new(&[], &groups, &collapsed, true).rows.is_empty());
-        assert_eq!(
-            Results::new(&matches, &groups, &collapsed, false)
-                .rows
-                .len(),
-            2
-        );
-        assert!(!Results::new(&matches, &[], &collapsed, false).grouped());
+        let previous = found.rows.last().copied();
+        let narrower = Results::new(&contexts, &groups, &collapsed, "DEV E", &mut matcher);
+        assert_eq!(narrower.selection(previous, true), Some(4));
+        let cleared = Results::new(&contexts, &groups, &collapsed, "", &mut matcher);
+        assert_eq!(cleared.count, 3);
+        assert_eq!(cleared.selection(previous, false), Some(1));
+        assert!(cleared.rows.iter().all(|row| matches!(
+            row,
+            Row::Group {
+                expanded: false,
+                ..
+            }
+        )));
+        let empty = Results::new(&contexts, &groups, &collapsed, "zzz", &mut matcher);
+        assert_eq!(empty.selection(previous, true), None);
     }
 
     #[test]
-    fn search_only_uses_space_inside_the_context_list() {
-        let sources = env::join_paths(["tests/fixtures/a.yaml", "tests/fixtures/b.yaml"]).unwrap();
-        let config = Sources::load(&sources).unwrap();
+    fn picker_has_one_search_row_and_optional_details_across_sizes_and_themes() {
+        let config = fixture_sources();
+        let contexts = config.contexts();
+        let mut matcher = Matcher::new(Config::DEFAULT);
+        let results = Results::new(&contexts, &[], &HashSet::new(), "stg", &mut matcher);
+        let mut list = ListState::default().with_selected(Some(0));
+        for theme in [Theme::CatppuccinMocha, Theme::TokyoNight, Theme::Dracula] {
+            let picker = Picker {
+                theme: theme.palette(),
+                contexts: &contexts,
+                config: &config,
+                active: Some(&contexts[0].id),
+            };
+            let mut terminal = test_terminal(100, 24);
+            for (width, height, details) in [
+                (100, 24, false),
+                (100, 24, true),
+                (43, 24, true),
+                (15, 8, true),
+                (4, 2, true),
+                (1, 1, true),
+                (100, 24, false),
+            ] {
+                terminal.backend_mut().resize(width, height);
+                terminal.autoresize().unwrap();
+                let frame = terminal
+                    .draw(|frame| {
+                        draw(
+                            frame,
+                            &picker,
+                            &results,
+                            &mut list,
+                            View {
+                                query: "stg",
+                                details,
+                                confirmation: None,
+                                certificates: [Status::Unknown; 3],
+                            },
+                        );
+                    })
+                    .unwrap();
+                assert_eq!(list.selected(), Some(0));
+                if width == 100 {
+                    let rows = lines(frame.buffer);
+                    assert!(
+                        rows[1]
+                            .trim_start()
+                            .starts_with(concat!("kshift v", env!("CARGO_PKG_VERSION")))
+                    );
+                    assert!(rows[1].trim_end().ends_with("Current: dev"));
+                    let label = frame.buffer.cell((87, 1)).unwrap();
+                    assert_eq!((label.symbol(), label.fg), ("C", picker.theme.muted));
+                    let active = frame.buffer.cell((96, 1)).unwrap();
+                    assert_eq!((active.symbol(), active.fg), ("d", picker.theme.success));
+                    let name = frame.buffer.cell((1, 1)).unwrap();
+                    assert_eq!(name.fg, picker.theme.accent);
+                    assert!(name.modifier.contains(Modifier::BOLD));
+                    let version = frame.buffer.cell((8, 1)).unwrap();
+                    assert_eq!(version.fg, picker.theme.muted);
+                    assert!(!version.modifier.contains(Modifier::BOLD));
+                    assert!(rows[2].trim().is_empty());
+                    assert!(rows[3].contains("❯ stg") && rows[3].contains("1/3"));
+                    assert!(rows[4].contains('─'));
+                    assert!(rows[5].contains("› staging"));
+                    assert!(!rows[21..].iter().any(|row| row.contains("Current:")));
+                    assert!(rows[22].contains("Esc Clear"));
+                    assert_eq!(rows.iter().any(|row| row.contains("API Server")), details);
+                    assert_eq!(rows[22].contains("Tab Hide details"), details);
+                    assert_eq!(terminal.backend_mut().get_cursor_position().unwrap().y, 3);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn header_fits_long_active_names_and_shows_none_outside_a_session() {
+        let config = fixture_sources();
+        let contexts = config.contexts();
+        let mut active = contexts[0].id.clone();
+        active.name = "production-".repeat(12);
+        let results = Results::new(
+            &contexts,
+            &[],
+            &HashSet::new(),
+            "stg",
+            &mut Matcher::new(Config::DEFAULT),
+        );
+        let mut terminal = test_terminal(36, 12);
+        for (active, right) in [(Some(&active), "…"), (None, "Current: None")] {
+            let picker = Picker {
+                theme: &MOCHA,
+                contexts: &contexts,
+                config: &config,
+                active,
+            };
+            let frame = terminal
+                .draw(|frame| {
+                    draw(
+                        frame,
+                        &picker,
+                        &results,
+                        &mut ListState::default().with_selected(Some(0)),
+                        View {
+                            query: "stg",
+                            details: false,
+                            confirmation: None,
+                            certificates: [Status::Unknown; 3],
+                        },
+                    );
+                })
+                .unwrap();
+            let rows = lines(frame.buffer);
+            assert!(rows[1].trim_start().starts_with(concat!(
+                "kshift v",
+                env!("CARGO_PKG_VERSION"),
+                " "
+            )));
+            assert!(rows[1].trim_end().ends_with(right));
+            assert!(!rows[1].contains("staging"));
+            assert_eq!(
+                frame.buffer.cell((34, 1)).unwrap().fg,
+                if active.is_some() {
+                    MOCHA.success
+                } else {
+                    MOCHA.muted
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn confirmation_ignores_enter_and_dims_the_unchanged_underlying_layout() {
+        for (code, expected) in [
+            (KeyCode::Enter, None),
+            (KeyCode::Tab, None),
+            (KeyCode::Down, None),
+            (KeyCode::Char('Y'), Some(true)),
+            (KeyCode::Char('N'), Some(false)),
+            (KeyCode::Esc, Some(false)),
+        ] {
+            assert_eq!(
+                confirmation_key(KeyEvent::new(code, KeyModifiers::NONE)),
+                expected
+            );
+        }
+        assert_eq!(
+            confirmation_key(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::SUPER)),
+            None
+        );
+        let config = fixture_sources();
         let contexts = config.contexts();
         let picker = Picker {
             theme: &MOCHA,
             contexts: &contexts,
             config: &config,
-            active: Some((&contexts[2].id, "monitoring")),
-            isolated: true,
-            cluster_count: 2,
-        };
-        let matches: Vec<_> = contexts.iter().collect();
-        let results = Results::new(&matches, &[], &HashSet::new(), false);
-        for width in [100, 54] {
-            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
-            let mut list = ListState::default().with_selected(Some(0));
-            let status = [Status::Valid(284 * SECONDS_PER_DAY); 3];
-            let mut right_panel = None;
-            let [left, details] = panel_areas(Rect::new(2, 3, width - 4, 17));
-            for mode in [Mode::Browse, Mode::Search, Mode::Browse] {
-                let frame = terminal
-                    .draw(|frame| {
-                        draw(frame, &picker, "", &results, &mut list, mode, status);
-                    })
-                    .unwrap();
-                let rows: Vec<_> = frame
-                    .buffer
-                    .content()
-                    .chunks(usize::from(width))
-                    .map(|row| row.iter().map(|cell| cell.symbol()).collect::<String>())
-                    .collect();
-                assert!(rows[1].contains("● staging / monitoring"));
-                assert!(rows[3].contains("Contexts") && rows[3].contains("Context details"));
-                assert!(rows[21].contains("Session isolated") && rows[21].contains("/ Search"));
-                assert_eq!(
-                    frame
-                        .buffer
-                        .cell((left.x, left.bottom() - 1))
-                        .unwrap()
-                        .symbol(),
-                    "╰"
-                );
-                assert_eq!(
-                    frame
-                        .buffer
-                        .cell((details.x, details.bottom() - 1))
-                        .unwrap()
-                        .symbol(),
-                    "╰"
-                );
-                let right: Vec<_> = (details.y..details.bottom())
-                    .flat_map(|y| (details.x..details.right()).map(move |x| (x, y)))
-                    .map(|point| frame.buffer.cell(point).unwrap().symbol().to_owned())
-                    .collect();
-                if let Some(previous) = &right_panel {
-                    assert_eq!(&right, previous);
-                } else {
-                    right_panel = Some(right);
-                }
-                let rendered = rows.join("\n");
-                assert!(rows[4].contains("dev") && rows[4].contains("Not active"));
-                let status = frame.buffer.cell((details.right() - 4, 4)).unwrap();
-                assert_eq!(
-                    (status.symbol(), status.fg, status.bg),
-                    ("e", MOCHA.muted, MOCHA.background)
-                );
-                assert!(rendered.contains("Exec plugin"));
-                assert!(rendered.contains("CERTIFICATES"));
-                if mode == Mode::Search {
-                    assert!(rows[5].contains("3/3"));
-                    assert!(rows[5].contains("/ "));
-                    assert!(rows[7].contains("❯ dev"));
-                    let search_x = left.x + 3;
-                    assert_eq!(frame.buffer.cell((search_x, 4)).unwrap().fg, MOCHA.accent);
-                    assert_eq!(
-                        terminal.backend_mut().get_cursor_position().unwrap(),
-                        (search_x + 3, 5).into()
-                    );
-                } else {
-                    assert!(!rendered.contains("3/3"));
-                    assert!(rows[4].contains("❯ dev"));
-                }
-                if width == 100 {
-                    assert!(rows[6].contains("Source"));
-                    assert!(rows[15].contains("✓ Valid · 284 days left"));
-                    let column = |row: &str, value| row[..row.find(value).unwrap()].chars().count();
-                    assert_eq!(column(&rows[8], "local-a"), column(&rows[15], "✓ Valid"));
-                }
-            }
-        }
-        let picker = Picker {
-            theme: &MOCHA,
             active: None,
-            isolated: false,
-            ..picker
         };
-        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        let results = Results::new(
+            &contexts,
+            &[],
+            &HashSet::new(),
+            "stg",
+            &mut Matcher::new(Config::DEFAULT),
+        );
+        let mut terminal = test_terminal(80, 22);
         let mut list = ListState::default().with_selected(Some(0));
         let frame = terminal
             .draw(|frame| {
                 draw(
                     frame,
                     &picker,
-                    "",
                     &results,
                     &mut list,
-                    Mode::Browse,
-                    [Status::NotConfigured; 3],
+                    View {
+                        query: "stg",
+                        details: true,
+                        confirmation: Some("staging"),
+                        certificates: [Status::Unknown; 3],
+                    },
                 );
             })
             .unwrap();
-        let rendered: String = frame
-            .buffer
-            .content()
+        let rows = lines(frame.buffer);
+        assert!(rows[3].contains("❯ stg"));
+        assert!(rows[5].contains("› staging"));
+        assert!(rows.iter().any(|row| row.contains("Confirm switch")));
+        assert!(rows.iter().any(|row| row.contains("Switch to staging?")));
+        assert!(
+            frame
+                .buffer
+                .cell((1, 3))
+                .unwrap()
+                .modifier
+                .contains(Modifier::DIM)
+        );
+        assert_eq!(list.selected(), Some(0));
+    }
+
+    #[test]
+    fn details_use_value_columns_until_the_panel_is_too_narrow() {
+        let config = fixture_sources();
+        let contexts = config.contexts();
+        let picker = Picker {
+            theme: &MOCHA,
+            contexts: &contexts,
+            config: &config,
+            active: None,
+        };
+        let staging = contexts
             .iter()
-            .map(|cell| cell.symbol())
-            .collect();
-        assert!(rendered.contains("No active session"));
-        assert!(!rendered.contains("Session isolated"));
-        assert!(!rendered.contains('●'));
-        assert!(!rendered.contains('✓'));
-        assert_eq!(
-            display_server("https://user:password@[::1]:6443/path?token=secret").as_deref(),
-            Some("https://[::1]:6443")
+            .find(|context| context.id.name == "staging")
+            .unwrap();
+        let server = "https://127.0.0.1:26443";
+        let mut terminal = test_terminal(72, 18);
+        for (width, height, stacked) in [
+            (72, 18, false),
+            (72, 40, false),
+            (42, 24, false),
+            (34, 24, false),
+            (33, 36, true),
+            (26, 36, true),
+            (72, 18, false),
+        ] {
+            terminal.backend_mut().resize(width, height);
+            terminal.autoresize().unwrap();
+            let frame = terminal
+                .draw(|frame| {
+                    draw_details(
+                        frame,
+                        &picker,
+                        Some(staging),
+                        frame.area(),
+                        [Status::NotConfigured; 3],
+                    );
+                })
+                .unwrap();
+            let rows = lines(frame.buffer);
+            let api = rows
+                .iter()
+                .position(|row| row.starts_with("API Server"))
+                .unwrap();
+            let namespace = rows
+                .iter()
+                .position(|row| row.starts_with("Namespace"))
+                .unwrap();
+            if stacked {
+                assert_eq!(rows[api].trim_end(), "API Server");
+                assert_eq!(rows[api + 1].trim_end(), server);
+                assert_eq!(rows[namespace].trim_end(), "Namespace");
+                assert_eq!(rows[namespace + 1].trim_end(), "monitoring");
+            } else {
+                let value_x = "Client certificate  ".len();
+                let (first, remaining) =
+                    server.split_at(server.len().min(usize::from(width) - value_x));
+                assert_eq!(rows[api][value_x..].trim_end(), first);
+                if !remaining.is_empty() {
+                    assert_eq!(&rows[api + 1][..value_x], " ".repeat(value_x));
+                    assert_eq!(rows[api + 1][value_x..].trim_end(), remaining);
+                    assert_eq!(
+                        frame
+                            .buffer
+                            .cell((value_x as u16, (api + 1) as u16))
+                            .unwrap()
+                            .fg,
+                        MOCHA.text
+                    );
+                }
+                assert_eq!(rows[namespace][value_x..].trim_end(), "monitoring");
+                assert!(
+                    rows.iter()
+                        .any(|row| row.contains("Client certificate  Not configured"))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn details_show_only_the_server_origin_and_clear_on_group_selection() {
+        let runtime = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/.runtime");
+        std::fs::create_dir_all(&runtime).unwrap();
+        let home = tempfile::tempdir_in(runtime).unwrap();
+        let source = home.path().join("kubeconfig.yaml");
+        let name = "監視".repeat(80);
+        std::fs::write(
+            &source,
+            format!(
+                r#"
+clusters:
+  - name: demo
+    cluster:
+      server: https://fixture-user:fixture-password@example.test:6443/path?token=fixture-query
+contexts:
+  - name: "{name}"
+    context: {{cluster: demo, namespace: "{name}", user: demo}}
+users:
+  - name: demo
+    user: {{token: fixture-bearer}}
+"#
+            ),
+        )
+        .unwrap();
+        let config = Sources::load(source.as_os_str()).unwrap();
+        let contexts = config.contexts();
+        let picker = Picker {
+            theme: &MOCHA,
+            contexts: &contexts,
+            config: &config,
+            active: None,
+        };
+        let groups = [ContextGroup {
+            name: "demo",
+            automatic: false,
+            contexts: contexts.iter().collect(),
+        }];
+        let results = Results::new(
+            &contexts,
+            &groups,
+            &HashSet::new(),
+            &name,
+            &mut Matcher::new(Config::DEFAULT),
         );
-        let home = std::path::Path::new("/test-home");
-        let path = home.join("directory/deep/fixture.yaml");
-        assert_eq!(
-            display_path(&path, Some(home), 60),
-            "~/directory/deep/fixture.yaml"
-        );
-        assert_eq!(display_path(&path, Some(home), 17), "~/…/fixture.yaml");
-        assert!(Span::raw(display_path(&path, Some(home), 8)).width() <= 8);
+        let mut list = ListState::default().with_selected(Some(1));
+        let mut terminal = test_terminal(120, 26);
+        let mut render = || {
+            let frame = terminal
+                .draw(|frame| {
+                    draw(
+                        frame,
+                        &picker,
+                        &results,
+                        &mut list,
+                        View {
+                            query: &name,
+                            details: true,
+                            confirmation: None,
+                            certificates: [Status::NotConfigured; 3],
+                        },
+                    );
+                })
+                .unwrap();
+            lines(frame.buffer).join("\n")
+        };
+        let rendered = render();
+        assert!(rendered.contains("https://example.test:6443"));
+        assert!(rendered.contains("Bearer token"));
+        assert!(rendered.contains("Client certificate  Not configured"));
+        for value in ["fixture-password", "fixture-query", "fixture-bearer"] {
+            assert!(!rendered.contains(value));
+        }
+        list.select(Some(0));
+        let frame = terminal
+            .draw(|frame| {
+                draw(
+                    frame,
+                    &picker,
+                    &results,
+                    &mut list,
+                    View {
+                        query: &name,
+                        details: true,
+                        confirmation: None,
+                        certificates: [Status::NotConfigured; 3],
+                    },
+                );
+            })
+            .unwrap();
+        let rendered = lines(frame.buffer).join("\n");
+        assert!(rendered.contains("No context selected") && !rendered.contains("example.test"));
     }
 
     #[test]
@@ -1653,327 +2043,6 @@ mod tests {
             assert_eq!(line.spans[0].content, expected);
             assert_eq!(line.style.fg, Some(color));
             assert!(line.width() <= usize::from(width));
-        }
-    }
-
-    #[test]
-    fn layout_keeps_panels_aligned_inside_the_viewport() {
-        for (width, height) in [(100, 16), (54, 18), (54, 5), (11, 6), (4, 2)] {
-            let area = Rect::new(1, 2, width, height);
-            let [list, details] = panel_areas(area);
-            assert!(list.intersection(area) == list);
-            if !details.is_empty() {
-                assert!(details.intersection(area) == details);
-                assert!(list.intersection(details).is_empty());
-                assert_eq!(list.y, details.y);
-                assert_eq!(list.height, details.height);
-                assert!(list.right() < details.x);
-            }
-        }
-    }
-
-    #[test]
-    fn picker_adapts_to_the_viewport_and_restores_the_top_group_after_growing() {
-        let sources = env::join_paths(["tests/fixtures/a.yaml", "tests/fixtures/b.yaml"]).unwrap();
-        let config = Sources::load(&sources).unwrap();
-        let contexts = config.contexts();
-        let picker = Picker {
-            theme: &MOCHA,
-            contexts: &contexts,
-            config: &config,
-            active: Some((&contexts[2].id, "monitoring")),
-            isolated: true,
-            cluster_count: 2,
-        };
-        let matches: Vec<_> = contexts.iter().collect();
-        let groups = [
-            ContextGroup {
-                name: "First",
-                automatic: false,
-                contexts: matches.clone(),
-            },
-            ContextGroup {
-                name: "Second",
-                automatic: false,
-                contexts: matches.clone(),
-            },
-            ContextGroup {
-                name: "Other",
-                automatic: true,
-                contexts: vec![&contexts[0], &contexts[2]],
-            },
-        ];
-        let results = Results::new(&matches, &groups, &HashSet::new(), false);
-        let selected = Some(results.rows.len() - 1);
-        let mut list = ListState::default().with_selected(selected);
-        let mut terminal = Terminal::new(TestBackend::new(60, 16)).unwrap();
-        for (width, height) in [(60, 16), (100, 24), (80, 24), (120, 32), (140, 35)] {
-            terminal.backend_mut().resize(width, height);
-            terminal.autoresize().unwrap();
-            let frame = terminal
-                .draw(|frame| {
-                    draw(
-                        frame,
-                        &picker,
-                        "",
-                        &results,
-                        &mut list,
-                        Mode::Browse,
-                        [Status::NotConfigured; 3],
-                    );
-                })
-                .unwrap();
-            let top = if height >= 20 { 3 } else { 2 };
-            let footer = Rect::new(2, height - u16::from(height >= 20) - 3, width - 4, 3);
-            let [left, right_panel] = panel_areas(Rect::new(2, top, width - 4, footer.y - top));
-            let bottom = footer.y - 1;
-            let buffer = frame.buffer;
-            let cell = |x, y| buffer.cell((x, y)).unwrap();
-            let right = right_panel.x;
-            assert_eq!(cell(2, top).symbol(), "╭");
-            assert_eq!(cell(right - 3, top).symbol(), "╮");
-            assert_eq!(cell(right - 2, top).symbol(), " ");
-            assert_eq!(cell(right - 1, top).symbol(), " ");
-            for panel in [left, right_panel] {
-                assert_eq!(cell(panel.x, panel.y).symbol(), "╭");
-                assert_eq!(cell(panel.x, bottom).symbol(), "╰");
-                assert_eq!(cell(panel.right() - 1, bottom).symbol(), "╯");
-            }
-            assert_eq!(cell(footer.x, footer.y).symbol(), "╭");
-            assert_eq!(cell(footer.x, footer.bottom() - 1).symbol(), "╰");
-            assert!((0..width).all(|x| cell(x, top - 1).symbol() == " "));
-            let row = |x, y, end| (x..end).map(|x| cell(x, y).symbol()).collect::<String>();
-            let list_row = |y| row(5, y, right - 5);
-            assert_eq!(list.selected(), selected);
-            assert_eq!(list.offset() == 0, height >= 24);
-            assert_eq!(list_row(top + 1).contains("First"), height >= 24);
-            if height >= 24 {
-                let gap_y = top + 5;
-                assert!(list_row(gap_y).trim().is_empty());
-                assert!(list_row(bottom - 1).starts_with("3 contexts"));
-            }
-            assert_eq!(cell(5, bottom - 2).fg, MOCHA.surface);
-
-            let start = right + 3;
-            let end = width - 5;
-            assert!(row(start, top + 1, end).starts_with("staging"));
-            assert!(row(start, top + 1, end).ends_with("✓ Current context"));
-            assert_eq!(cell(start, top + 1).fg, MOCHA.text);
-            assert!(cell(start, top + 1).modifier.contains(Modifier::BOLD));
-            assert_eq!(cell(end - 1, top + 1).fg, MOCHA.success);
-            let details: Vec<_> = (top + 2..bottom).map(|y| row(start, y, end)).collect();
-            let rules = details.iter().filter(|line| line.starts_with('─')).count();
-            assert_eq!(rules, if height >= 32 { 4 } else { 0 });
-            let source = details
-                .iter()
-                .position(|line| line.starts_with("Source"))
-                .unwrap();
-            assert_eq!(cell(start, top + 2 + source as u16).fg, MOCHA.detail_label);
-            if height >= 24 {
-                for heading in ["IDENTITY", "CLUSTER", "AUTHENTICATION", "CERTIFICATES"] {
-                    let index = details
-                        .iter()
-                        .position(|line| line.trim_end() == heading)
-                        .unwrap();
-                    let y = top + 2 + index as u16;
-                    assert_eq!(cell(start, y).fg, MOCHA.accent);
-                    assert!(cell(start, y).modifier.contains(Modifier::BOLD));
-                    if height >= 32 {
-                        assert_eq!(row(start, y - 1, end), "─".repeat(usize::from(end - start)));
-                        assert_eq!(cell(start, y - 1).fg, MOCHA.surface);
-                    }
-                }
-                for label in [
-                    "Source",
-                    "Cluster",
-                    "API Server",
-                    "Namespace",
-                    "User",
-                    "Auth",
-                    "Cluster CA",
-                    "OIDC CA",
-                    "Client certificate",
-                ] {
-                    assert!(
-                        details
-                            .iter()
-                            .any(|line| line.starts_with(&format!("{label} ")))
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn picker_clips_long_unicode_fields_and_only_displays_the_server_origin() {
-        let runtime = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/.runtime");
-        std::fs::create_dir_all(&runtime).unwrap();
-        let home = tempfile::tempdir_in(runtime).unwrap();
-        let source = home.path().join("kubeconfig.yaml");
-        let query = "監視".repeat(80);
-        std::fs::write(
-            &source,
-            format!(
-                r#"
-clusters:
-  - name: demo
-    cluster:
-      server: https://fixture-user:fixture-password@example.test:6443/path?token=fixture-query
-contexts:
-  - name: "{query}"
-    context: {{cluster: demo, namespace: "{query}", user: demo}}
-users:
-  - name: demo
-    user: {{token: fixture-bearer}}
-"#
-            ),
-        )
-        .unwrap();
-        let config = Sources::load(source.as_os_str()).unwrap();
-        let contexts = config.contexts();
-        let picker = Picker {
-            theme: &MOCHA,
-            contexts: &contexts,
-            config: &config,
-            active: None,
-            isolated: false,
-            cluster_count: 1,
-        };
-        let matches: Vec<_> = contexts.iter().collect();
-        let results = Results::new(&matches, &[], &HashSet::new(), true);
-        let mut list = ListState::default().with_selected(Some(0));
-        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
-        for width in [100, 54, 28, 100] {
-            terminal.backend_mut().resize(width, 24);
-            terminal.autoresize().unwrap();
-            let frame = terminal
-                .draw(|frame| {
-                    draw(
-                        frame,
-                        &picker,
-                        &query,
-                        &results,
-                        &mut list,
-                        Mode::Search,
-                        [Status::NotConfigured; 3],
-                    );
-                })
-                .unwrap();
-            assert_eq!(list.selected(), Some(0));
-            let [left, details] = panel_areas(Rect::new(2, 3, width - 4, 17));
-            for panel in [left, details] {
-                assert_eq!(
-                    frame
-                        .buffer
-                        .cell((panel.right() - 1, panel.bottom() - 1))
-                        .unwrap()
-                        .symbol(),
-                    "╯"
-                );
-            }
-            let rendered: String = frame
-                .buffer
-                .content()
-                .iter()
-                .map(|cell| cell.symbol())
-                .collect();
-            for value in ["fixture-password", "fixture-query", "fixture-bearer"] {
-                assert!(!rendered.contains(value));
-            }
-            if width == 100 {
-                let row = |y| {
-                    (details.x + 3..details.right() - 3)
-                        .map(|x| frame.buffer.cell((x, y)).unwrap().symbol())
-                        .collect::<String>()
-                };
-                assert!(row(4).starts_with('監'));
-                assert!(row(5).ends_with("Not active"));
-                assert!(rendered.contains("https://example.test:6443"));
-                assert!(rendered.contains("Bearer token"));
-            }
-        }
-    }
-
-    #[test]
-    fn resizing_preserves_search_focus_and_selection() {
-        let sources = env::join_paths(["tests/fixtures/a.yaml", "tests/fixtures/b.yaml"]).unwrap();
-        let config = Sources::load(&sources).unwrap();
-        let contexts = config.contexts();
-        let query = "staging";
-        let picker = Picker {
-            theme: &MOCHA,
-            contexts: &contexts,
-            config: &config,
-            active: Some((&contexts[0].id, "default")),
-            isolated: false,
-            cluster_count: 2,
-        };
-        let matches: Vec<_> = contexts
-            .iter()
-            .filter(|context| context.id.name.contains(query))
-            .collect();
-        let results = Results::new(&matches, &[], &HashSet::new(), true);
-        let mut list = ListState::default().with_selected(Some(0));
-        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
-        for (width, height) in [
-            (100, 24),
-            (100, 13),
-            (100, 9),
-            (25, 9),
-            (3, 2),
-            (54, 26),
-            (100, 24),
-        ] {
-            terminal.backend_mut().resize(width, height);
-            terminal.autoresize().unwrap();
-            let frame = terminal
-                .draw(|frame| {
-                    draw(
-                        frame,
-                        &picker,
-                        query,
-                        &results,
-                        &mut list,
-                        Mode::Search,
-                        [Status::Unknown; 3],
-                    );
-                })
-                .unwrap();
-            assert_eq!(frame.area, Rect::new(0, 0, width, height));
-            assert_eq!(list.selected(), Some(0));
-            if width == 100 {
-                let framed_footer = height >= 10;
-                let footer_height = if framed_footer { 3 } else { 1 };
-                let footer_top = height - u16::from(height >= 20) - footer_height;
-                let row = |y| {
-                    (0..width)
-                        .map(|x| frame.buffer.cell((x, y)).unwrap().symbol())
-                        .collect::<String>()
-                };
-                if framed_footer {
-                    assert_eq!(row(footer_top - 1).matches('╰').count(), 2);
-                    assert_eq!(frame.buffer.cell((2, footer_top)).unwrap().symbol(), "╭");
-                } else {
-                    assert_eq!(row(footer_top - 2).matches('╰').count(), 2);
-                    assert!(row(footer_top - 1).trim().is_empty());
-                }
-                assert!(row(footer_top + u16::from(framed_footer)).contains("/ Search"));
-                let rendered: String = frame
-                    .buffer
-                    .content()
-                    .iter()
-                    .map(|cell| cell.symbol())
-                    .collect();
-                assert!(rendered.contains("staging"));
-                assert!(rendered.contains("❯ staging"));
-                assert!(frame.buffer.content().iter().any(|cell| {
-                    cell.symbol() == "❯" && cell.fg == MOCHA.accent && cell.bg == MOCHA.surface
-                }));
-                let search_row = if height == 24 { 4 } else { 2 };
-                let search_start = frame.buffer.cell((5, search_row)).unwrap();
-                assert_eq!(search_start.symbol(), if framed_footer { "╭" } else { "/" });
-                assert_eq!(search_start.fg, MOCHA.accent);
-            }
         }
     }
 }

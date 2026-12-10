@@ -4,7 +4,7 @@
 
 Browse your kubeconfigs, inspect a context, and open it in an isolated shell. Keep development and production open in separate terminals while using your usual `kubectl`, Helm, and authentication plugins.
 
-![kshift terminal demo showing grouped contexts, search, a certificate warning, and a confirmed switch to production](docs/kshift.gif)
+![kshift picker showing grouped contexts, fuzzy search, optional details, and the switch confirmation dialog](docs/kshift.gif)
 
 ## What kshift does
 
@@ -36,9 +36,9 @@ cargo install kshift
 
 ## Quick start
 
-Run `kshift` to open the picker. Use the arrow keys or Page Up and Page Down to move, `/` to search, and Enter to switch. A blue cursor marks the selected row, and a green check marks the active context. Press Esc to clear and close search, `?` for help, or `q` to quit the picker.
+Run `kshift` and start typing to search. Use the arrow keys or Page Up and Page Down to move, and press Enter to switch. The `›` marker points to the selected row, and a green `✓` marks the active context. When the active context is selected, the `›` is green. The top-right corner shows the active context even when it is hidden from the list.
 
-Fuzzy search matches context names case-insensitively, allowing characters to be skipped. For example, stg matches staging. When contexts are grouped, matches are ranked by relevance within each group.
+Fuzzy search matches context and group names case-insensitively and highlights matching characters. For example, `stg` matches `staging`. A group name match shows all its contexts, with matching context names ranked first and the other contexts in their original order. The result counter includes each context once, even when it appears in multiple groups. Press Tab to show or hide details. Backspace removes a character, Ctrl+U or Esc clears the query, and Esc with an empty query exits the picker.
 
 | Command | What it does |
 | --- | --- |
@@ -84,9 +84,9 @@ KSHIFT_CONFIG="$HOME/configs/work.yaml" kshift list
 
 ### Context groups
 
-Groups are optional and appear in declaration order. Empty groups are hidden, and unmatched contexts appear under **Other**. A context can belong to several groups. Press Space on a group heading to collapse or expand it. Search temporarily expands matching groups and restores their previous state when you clear it.
+Groups are optional and appear in declaration order. Empty groups are hidden, and unmatched contexts appear under **Other**. A context can belong to several groups. With an empty query, press Space to fold or expand the selected group or the selected context's group. Enter also works on group headings. While searching, Space adds to the query. Search temporarily expands matching groups and clearing the query restores their previous state.
 
-If any matching group sets `confirm: true`, switching requires `y` in an interactive terminal. Press `n` or Esc to cancel. This also applies when switching directly with `kshift ctx <name>`.
+If any matching group sets `confirm: true`, press `y` to confirm in an interactive terminal. Press `n`, Esc, or Ctrl+C to cancel. This also applies when switching directly with `kshift ctx <name>`.
 
 ### How sessions work
 

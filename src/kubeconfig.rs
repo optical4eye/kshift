@@ -130,7 +130,6 @@ pub struct ContextId {
 
 pub(crate) struct ContextSummary {
     pub(crate) id: ContextId,
-    pub(crate) cluster: String,
 }
 
 pub(crate) struct Sources(Vec<Source>);
@@ -191,11 +190,6 @@ impl Sources {
                         source: path.clone(),
                         name: entry.name.clone(),
                     },
-                    cluster: entry
-                        .context
-                        .as_ref()
-                        .map(|context| context.cluster.clone())
-                        .unwrap_or_default(),
                 })
             })
             .collect()
