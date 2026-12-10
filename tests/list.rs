@@ -135,8 +135,100 @@ fn nushell_completion_declares_commands_and_path_flags() {
     assert!(output.status.success(), "{:?}", output);
     let script = String::from_utf8(output.stdout).unwrap();
     assert!(script.contains(r#"export extern "kshift ctx" ["#));
+    assert!(script.contains(r#"name?: string@"nu-complete kshift contexts""#));
     assert!(script.contains("--source: path"));
     assert!(script.contains("export use completions *"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn completions_offer_context_names_and_paths_in_their_respective_positions() {
+    let home = home();
+    let settings = home.path().join(".config/kshift/kshift.yaml");
+    let source = home.path().join("candidate.yaml");
+    write_context(&source, "staging-blue");
+    write_context(&home.path().join("duplicate.yaml"), "staging-blue");
+    write_context(&home.path().join("development.yaml"), "development");
+    write_context(&home.path().join("foreign.yaml"), "foreign");
+    fs::write(&settings, "kubeconfig: {include: [../../candidate.yaml, ../../duplicate.yaml, ../../development.yaml]}\n").unwrap();
+    let bin = Path::new(env!("CARGO_BIN_EXE_kshift")).parent().unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(bin.to_path_buf())
+            .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+    )
+    .unwrap();
+    for (generator, shell, check) in [
+        (
+            "bash",
+            "bash",
+            r#"source completion.nu
+               COMP_CWORD=2
+               COMP_WORDS=(kshift ctx '')
+               _kshift kshift '' ctx
+               [[ "${COMPREPLY[*]}" == 'development staging-blue' ]] || exit 1
+               COMP_WORDS=(kshift ctx stag)
+               _kshift kshift stag ctx
+               [[ "${COMPREPLY[*]}" == staging-blue ]] || exit 2
+               COMP_WORDS=(kshift ctx cand)
+               _kshift kshift cand ctx
+               [[ ${#COMPREPLY[@]} == 0 ]] || exit 3
+               COMP_CWORD=3
+               COMP_WORDS=(kshift ctx --source cand)
+               _kshift kshift cand --source
+               [[ "${COMPREPLY[*]}" == candidate.yaml ]] || exit 4
+               COMP_CWORD=4
+               COMP_WORDS=(kshift ctx --source candidate.yaml stag)
+               _kshift kshift stag candidate.yaml
+               [[ ${#COMPREPLY[@]} == 0 ]]"#,
+        ),
+        (
+            "fish",
+            "fish",
+            r#"source completion.nu
+               test (count (complete -C 'kshift ctx stag')) -eq 1; or exit 1
+               string match -q staging-blue (complete -C 'kshift ctx stag'); or exit 2
+               test (count (complete -C 'kshift ctx cand')) -eq 0; or exit 3
+               string match -q candidate.yaml (complete -C 'kshift ctx --source cand'); or exit 4
+               test (count (complete -C 'kshift ctx --source candidate.yaml stag')) -eq 0"#,
+        ),
+        (
+            "nushell",
+            "nu",
+            r#"use completion.nu *
+               if ("kshift ctx stag" | commandline complete) != [staging-blue] { exit 1 }
+               if ("kshift ctx cand" | commandline complete) != [] { exit 2 }
+               if ("kshift ctx --source cand" | commandline complete) != [candidate.yaml] { exit 3 }
+               if ("kshift ctx --source candidate.yaml stag" | commandline complete) != [] { exit 4 }"#,
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_kshift"))
+            .args(["completion", generator])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        fs::write(home.path().join("completion.nu"), output.stdout).unwrap();
+        let mut command = Command::new(shell);
+        if shell == "nu" {
+            command.arg("--no-config-file");
+        }
+        let output = command
+            .args(["-c", check])
+            .current_dir(home.path())
+            .env("HOME", home.path())
+            .env("PATH", &path)
+            .env("KSHIFT_CONFIG", &settings)
+            .env("KUBECONFIG", home.path().join("foreign.yaml"))
+            .env_remove("KSHIFT_SESSION")
+            .env_remove("BASH_ENV")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{shell}: {:?}\n{}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -147,6 +239,9 @@ fn zsh_tab_completes_the_command_in_a_terminal() {
 
     let home = home();
     let script_path = home.path().join("_kshift");
+    write_context(&home.path().join("candidate.yaml"), "staging-blue");
+    let settings = home.path().join("settings.yaml");
+    fs::write(&settings, "kubeconfig: {include: [candidate.yaml]}\n").unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_kshift"))
         .args(["completion", "zsh"])
         .output()
@@ -163,7 +258,10 @@ fn zsh_tab_completes_the_command_in_a_terminal() {
         .env("NO_COLOR", "1")
         .env_remove("CLICOLOR_FORCE")
         .env("KSHIFT_BIN", env!("CARGO_BIN_EXE_kshift"))
+        .env("KSHIFT_CONFIG", settings)
+        .env_remove("KSHIFT_SESSION")
         .env("SCRIPT", script_path)
+        .current_dir(home.path())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
@@ -173,7 +271,9 @@ fn zsh_tab_completes_the_command_in_a_terminal() {
     input
         .write_all(
             b"autoload -Uz compinit; compinit -D; source \"$SCRIPT\"; \
-              kshift() { \"$KSHIFT_BIN\" \"$@\"; }; bindkey -e; printf '%s%s\\n' COMPLETION _READY\r",
+              export PATH=\"${KSHIFT_BIN:h}:$PATH\"; \
+              kshift() { if [[ $1 == ctx ]]; then printf '%s:%s:%s:%s\\n' CHOICE \"${2-}\" \"${3-}\" \"${4-}\"; else \"$KSHIFT_BIN\" \"$@\"; fi; }; \
+              bindkey -e; printf '%s%s\\n' COMPLETION _READY\r",
         )
         .unwrap();
     let mut transcript = String::new();
@@ -191,6 +291,28 @@ fn zsh_tab_completes_the_command_in_a_terminal() {
             0,
             "{transcript}"
         );
+    }
+    for (keys, marker) in [
+        (b"kshift ctx stag\t\r".as_slice(), "CHOICE:staging-blue:"),
+        (b"kshift ctx cand\t\r", "CHOICE:cand:"),
+        (
+            b"kshift ctx --source cand\t\r",
+            "CHOICE:--source:candidate.yaml",
+        ),
+        (
+            b"kshift ctx --source candidate.yaml stag\t\r",
+            "CHOICE:--source:candidate.yaml:stag",
+        ),
+    ] {
+        input.write_all(keys).unwrap();
+        let start = transcript.len();
+        while !transcript[start..].contains(marker) {
+            assert_ne!(
+                output.read_line(&mut transcript).unwrap(),
+                0,
+                "{transcript}"
+            );
+        }
     }
     input.write_all(b"exit\r").unwrap();
     drop(input);

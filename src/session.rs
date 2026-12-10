@@ -191,6 +191,23 @@ pub fn list_contexts(output: &mut impl Write) -> io::Result<()> {
     kubeconfig::list_contexts(&original_sources(discover)?, output)
 }
 
+pub fn complete_context_names(output: &mut impl Write) -> io::Result<()> {
+    let Ok(sources) = original_sources(discover).and_then(|paths| Sources::load(&paths)) else {
+        return Ok(());
+    };
+    let mut names = std::collections::BTreeSet::new();
+    for context in sources.contexts() {
+        let name = context.id.name;
+        if !name.is_empty() && !name.chars().any(char::is_control) {
+            names.insert(name);
+        }
+    }
+    for name in names {
+        writeln!(output, "{name}")?;
+    }
+    Ok(())
+}
+
 pub fn current_context(output: &mut impl Write) -> io::Result<()> {
     match active_selection()? {
         Some((id, namespace, _)) => writeln!(
@@ -203,9 +220,27 @@ pub fn current_context(output: &mut impl Write) -> io::Result<()> {
     }
 }
 
-pub(crate) fn active_selection() -> io::Result<Option<(ContextId, String, OsString)>> {
+pub fn current_config_path(output: &mut impl Write) -> io::Result<()> {
+    let (path, session) =
+        active_session()?.ok_or_else(|| io::Error::other("no active kshift session"))?;
+    session.active()?;
+    output.write_all(path.join(CONFIG).as_os_str().as_encoded_bytes())?;
+    output.write_all(b"\n")
+}
+
+fn active_session() -> io::Result<Option<(PathBuf, Session)>> {
     env::var_os("KSHIFT_SESSION")
-        .map(|path| Session::open(Path::new(&path), OFlags::RDONLY)?.active())
+        .map(|path| {
+            let path = PathBuf::from(path);
+            let session = Session::open(&path, OFlags::RDONLY)?;
+            Ok((path, session))
+        })
+        .transpose()
+}
+
+pub(crate) fn active_selection() -> io::Result<Option<(ContextId, String, OsString)>> {
+    active_session()?
+        .map(|(_, session)| session.active())
         .transpose()
 }
 
@@ -214,17 +249,31 @@ pub fn switch_context(name: &str) -> io::Result<Option<ExitStatus>> {
 }
 
 pub fn switch_context_from(name: &str, source: Option<&Path>) -> io::Result<Option<ExitStatus>> {
+    switch_named_or_current(Some(name), source)
+}
+
+pub fn switch_source(source: &Path) -> io::Result<Option<ExitStatus>> {
+    switch_named_or_current(None, Some(source))
+}
+
+fn switch_named_or_current(
+    name: Option<&str>,
+    source: Option<&Path>,
+) -> io::Result<Option<ExitStatus>> {
     let settings = Settings::load()?;
     activate_context(
         &settings,
         |paths| {
             let sources = Sources::for_source(paths, source)?;
-            let id = sources.identify(name)?;
+            let id = match name {
+                Some(name) => sources.identify(name)?,
+                None => sources.identify_current()?,
+            };
             let config = sources.select(&id)?;
             Ok((id, config))
         },
-        || match protected_group(&settings.groups, name) {
-            Some(_) => crate::tui::confirm_switch(settings.theme, name),
+        |id| match protected_group(&settings.groups, &id.name) {
+            Some(_) => crate::tui::confirm_switch(settings.theme, &id.name),
             None => Ok(true),
         },
     )
@@ -246,20 +295,20 @@ pub fn pick_and_switch_context() -> io::Result<Option<ExitStatus>> {
             }
             Ok((id, config))
         },
-        || Ok(true),
+        |_| Ok(true),
     )
 }
 
 fn activate_context(
     settings: &Settings,
     prepare: impl FnOnce(&OsStr) -> io::Result<(ContextId, Kubeconfig)>,
-    confirm: impl FnOnce() -> io::Result<bool>,
+    confirm: impl FnOnce(&ContextId) -> io::Result<bool>,
 ) -> io::Result<Option<ExitStatus>> {
     if let Some(path) = env::var_os("KSHIFT_SESSION") {
         let session = Session::open(Path::new(&path), OFlags::RDWR)?;
         let sources = session.state()?.sources;
         let (id, config) = prepare(&sources)?;
-        if !confirm()? {
+        if !confirm(&id)? {
             return Ok(None);
         }
         session.guard.lock()?;
@@ -476,7 +525,7 @@ fn wait_for_shell(mut command: Command, interrupted: &AtomicUsize) -> io::Result
 fn start_session(
     settings: &Settings,
     prepare: impl FnOnce(&OsStr) -> io::Result<(ContextId, Kubeconfig)>,
-    confirm: impl FnOnce() -> io::Result<bool>,
+    confirm: impl FnOnce(&ContextId) -> io::Result<bool>,
 ) -> io::Result<Option<ExitStatus>> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(io::Error::other("ctx requires an interactive terminal"));
@@ -496,7 +545,7 @@ fn start_session(
         ));
     }
     let (id, config) = prepare(&sources)?;
-    if !confirm()? {
+    if !confirm(&id)? {
         return Ok(None);
     }
     let interrupted = Arc::new(AtomicUsize::new(0));

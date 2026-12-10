@@ -223,6 +223,22 @@ impl Sources {
         })
     }
 
+    pub(crate) fn identify_current(&self) -> io::Result<ContextId> {
+        let [source] = self.0.as_slice() else {
+            return Err(io::Error::other("expected exactly one kubeconfig source"));
+        };
+        let (name, _) = current_selection(&source.config).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("invalid current-context in {:?}: {error}", source.path),
+            )
+        })?;
+        Ok(ContextId {
+            source: source.path.clone(),
+            name: name.into(),
+        })
+    }
+
     pub(crate) fn resolve(&self, id: &ContextId) -> io::Result<ResolvedContext<'_>> {
         let source = self
             .0
@@ -529,6 +545,37 @@ mod tests {
     use base64::{Engine, engine::general_purpose::STANDARD};
 
     use super::*;
+
+    #[test]
+    fn current_context_is_taken_from_the_selected_source() {
+        let a = Path::new("tests/fixtures/a.yaml");
+        let b = Path::new("tests/fixtures/b.yaml");
+        let paths = env::join_paths([a, b]).unwrap();
+        let mut selected = Sources::for_source(&paths, Some(b)).unwrap();
+        assert_eq!(
+            selected.identify_current().unwrap(),
+            ContextId {
+                source: b.into(),
+                name: "staging".into()
+            }
+        );
+        selected.0[0].config.current_context = Some("missing-context".into());
+        assert!(
+            selected
+                .identify_current()
+                .unwrap_err()
+                .to_string()
+                .contains("missing-context")
+        );
+        let empty = Sources::for_source(&paths, Some(a)).unwrap();
+        assert!(
+            empty
+                .identify_current()
+                .unwrap_err()
+                .to_string()
+                .contains("no current context is set")
+        );
+    }
 
     #[test]
     fn empty_embedded_client_key_validates_relative_file() {
