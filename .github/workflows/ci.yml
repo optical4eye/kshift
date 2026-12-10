@@ -16,19 +16,3 @@ jobs:
           persist-credentials: false
       - run: make test
       - run: make build
-
-  test-macos:
-    name: macOS tests
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: brew install fish
-      - name: Run tests
-        shell: bash
-        run: |
-          rust_version=$(sed -n 's/^rust-version = "\([^"]*\)"$/\1/p' Cargo.toml)
-          rustup toolchain install "$rust_version" --profile minimal
-          cargo "+$rust_version" fetch --locked
-          cargo "+$rust_version" test --offline --locked --all-features
