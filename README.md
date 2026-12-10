@@ -26,6 +26,14 @@ brew tap optical4eye/kshift
 brew install optical4eye/kshift/kshift
 ```
 
+### Cargo
+
+For versions published on [crates.io](https://crates.io/crates/kshift), install with:
+
+```sh
+cargo install kshift --locked
+```
+
 ## Quick start
 
 Run `kshift` to open the picker. Use the arrow keys or Page Up and Page Down to move, `/` to search, and Enter to switch. A blue cursor marks the selected row, and a green check marks the active context. Press Esc to clear and close search, `?` for help, or `q` to quit the picker.
@@ -102,7 +110,9 @@ make build      # Write the Linux release binary to target/docker/kshift
 make lockfile   # Regenerate Cargo.lock
 ```
 
-CI runs on pull requests and pushes to `main`. To publish a release, push a `vX.Y.Z` tag that matches the version in `Cargo.toml`. Linux release builds use Docker and macOS release builds run on macOS.
+CI runs on pull requests and pushes to `main`, with Docker checks on Linux and native tests on macOS. To publish a release, push a `vX.Y.Z` tag that matches the version in `Cargo.toml`. Linux release builds use Docker and macOS release builds run on macOS.
+
+For the first crates.io publication, run `cargo publish --dry-run --locked` from the release commit, then publish manually with `cargo login` and `cargo publish --locked`. On crates.io, configure [Trusted Publishing](https://crates.io/docs/trusted-publishing) for `optical4eye/kshift`, workflow `release.yml`, and GitHub environment `release`. Set the GitHub Actions repository variable `PUBLISH_CRATES_IO` to `true` for subsequent releases. The workflow then publishes to crates.io after uploading the GitHub release assets.
 
 ## Acknowledgements
 
@@ -110,4 +120,4 @@ kshift was inspired by [kubie](https://github.com/kubie-org/kubie), especially i
 
 ## License
 
-[MIT](LICENSE)
+Licensed under either the [MIT License](LICENSE) or the [Apache License, Version 2.0](LICENSE-APACHE), at your option.

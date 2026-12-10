@@ -3,7 +3,9 @@ name = "kshift"
 version = "0.3.0"
 edition = "2024"
 rust-version = "1.100.1"
-license = "MIT"
+license = "MIT OR Apache-2.0"
+description = "Switch Kubernetes contexts in isolated shell sessions"
+repository = "https://github.com/optical4eye/kshift"
 
 [dependencies]
 base64 = "0.23"
