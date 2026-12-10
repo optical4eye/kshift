@@ -123,6 +123,22 @@ fn completions_work_without_a_configuration() {
     }
 }
 
+#[test]
+fn nushell_completion_declares_commands_and_path_flags() {
+    let home = home();
+    let output = Command::new(env!("CARGO_BIN_EXE_kshift"))
+        .args(["completion", "nushell"])
+        .env("HOME", home.path())
+        .env("KSHIFT_CONFIG", home.path().join("missing.yaml"))
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{:?}", output);
+    let script = String::from_utf8(output.stdout).unwrap();
+    assert!(script.contains(r#"export extern "kshift ctx" ["#));
+    assert!(script.contains("--source: path"));
+    assert!(script.contains("export use completions *"));
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn zsh_tab_completes_the_command_in_a_terminal() {

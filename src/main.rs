@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 use clap::{CommandFactory, Parser, Subcommand, ValueEnum, ValueHint};
 use clap_complete::{Generator, Shell};
+use clap_complete_nushell::Nushell;
 
 #[derive(Parser)]
 #[command(version, about = "Manage local Kubernetes contexts")]
@@ -35,17 +36,19 @@ enum CompletionShell {
     Bash,
     Zsh,
     Fish,
+    Nushell,
 }
 
 fn print_completion(shell: CompletionShell) -> io::Result<ExitCode> {
-    let shell = match shell {
-        CompletionShell::Bash => Shell::Bash,
-        CompletionShell::Zsh => Shell::Zsh,
-        CompletionShell::Fish => Shell::Fish,
+    let generator: &dyn Generator = match shell {
+        CompletionShell::Bash => &Shell::Bash,
+        CompletionShell::Zsh => &Shell::Zsh,
+        CompletionShell::Fish => &Shell::Fish,
+        CompletionShell::Nushell => &Nushell,
     };
     let mut command = Cli::command().bin_name("kshift");
     command.build();
-    shell.try_generate(&command, &mut io::stdout().lock())?;
+    generator.try_generate(&command, &mut io::stdout().lock())?;
     Ok(ExitCode::SUCCESS)
 }
 

@@ -28,7 +28,7 @@ brew install optical4eye/kshift/kshift
 
 ### Cargo
 
-For versions published on [crates.io](https://crates.io/crates/kshift), install with:
+Install via Cargo:
 
 ```sh
 cargo install kshift
@@ -88,7 +88,7 @@ If any matching group sets `confirm: true`, switching requires `y` in an interac
 
 ### How sessions work
 
-kshift sets `KUBECONFIG` in the child shell, pointing it at a private temporary file with the selected context and its referenced cluster and user. Bash, Zsh, Fish, sh and dash restore that value after startup and before accepting commands. For sh and dash, use a literal path in `ENV`. Relative certificate, key, and token paths are resolved from the source file. Discovery uses only the configured include and exclude entries or the built-in defaults.
+kshift sets `KUBECONFIG` in the child shell, pointing it at a private temporary file with the selected context and its referenced cluster and user. Bash, Zsh, Fish, Nushell, sh and dash restore that value after startup and before accepting commands. For sh and dash, use a literal path in `ENV`. Relative certificate, key, and token paths are resolved from the source file. Discovery uses only the configured include and exclude entries or the built-in defaults.
 
 Every directory in the resolved temporary path must be owned by the current user or root. A directory writable by group or others must have the sticky bit set. kshift removes the session directory when the shell exits or when kshift receives `SIGHUP` or `SIGTERM`. A forced stop with `SIGKILL` can leave the directory behind.
 
@@ -103,6 +103,14 @@ Add the line for your shell to its startup file to complete kshift commands and 
 | Bash | `~/.bashrc` | `source <(kshift completion bash)` |
 | Zsh | `~/.zshrc`, after `compinit` | `source <(kshift completion zsh)` |
 | Fish | `~/.config/fish/config.fish` | `kshift completion fish \| source` |
+
+For Nushell, run this once and start a new shell:
+
+```nu
+let autoload = ($nu.user-autoload-dirs | first)
+mkdir $autoload
+kshift completion nushell | save --force ($autoload | path join "kshift.nu")
+```
 
 ## Acknowledgements
 

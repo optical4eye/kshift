@@ -335,16 +335,18 @@ export KUBECONFIG="${KSHIFT_KUBECONFIG:?}" || exit 1
 unset KSHIFT_KUBECONFIG
 "#;
 
-fn interactive_shell(directory: &Path, fd: &File, kubeconfig: &OsStr) -> io::Result<Command> {
-    let shell = env::var_os("SHELL")
-        .filter(|shell| !shell.is_empty())
-        .unwrap_or_else(|| "/bin/sh".into());
-    let mut command = Command::new(&shell);
+fn interactive_shell(
+    shell: &OsStr,
+    directory: &Path,
+    fd: &File,
+    kubeconfig: &OsStr,
+) -> io::Result<Command> {
+    let mut command = Command::new(shell);
     command
         .env("KUBECONFIG", kubeconfig)
         .env("KSHIFT_KUBECONFIG", kubeconfig)
         .env("KSHIFT_SESSION", directory);
-    match Path::new(&shell).file_name().and_then(OsStr::to_str) {
+    match Path::new(shell).file_name().and_then(OsStr::to_str) {
         Some("bash") => {
             let mut rc = create_file(fd, "bashrc")?;
             rc.write_all(b"if [ -r ~/.bashrc ]; then . ~/.bashrc; fi\n")?;
@@ -393,6 +395,12 @@ if [[ -r "${ZDOTDIR-$HOME}/.zshrc" ]]; then source "${ZDOTDIR-$HOME}/.zshrc"; fi
                 "test -n \"$KSHIFT_KUBECONFIG\"; and set -gx KUBECONFIG \"$KSHIFT_KUBECONFIG\"; or exit 1; set -e KSHIFT_KUBECONFIG",
             ]);
         }
+        Some("nu") => {
+            command.args([
+                "--execute",
+                "if ($env.KSHIFT_KUBECONFIG? | is-empty) { exit 1 }; $env.KUBECONFIG = $env.KSHIFT_KUBECONFIG; hide-env KSHIFT_KUBECONFIG",
+            ]);
+        }
         Some("sh" | "dash") => {
             let mut rc = create_file(fd, "shrc")?;
             rc.write_all(
@@ -415,7 +423,7 @@ if [ -n "${ENV-}" ] && [ -r "$ENV" ]; then . "$ENV"; fi
         _ => {
             return Err(io::Error::new(
                 ErrorKind::Unsupported,
-                "unsupported session shell (use bash, zsh, fish, sh, or dash)",
+                "unsupported session shell (use bash, zsh, fish, nu, sh, or dash)",
             ));
         }
     }
@@ -505,7 +513,10 @@ fn start_session(
         )
     })?;
     let fd = open_directory(directory.path())?;
-    let shell = interactive_shell(directory.path(), &fd, &kubeconfig)?;
+    let shell = env::var_os("SHELL")
+        .filter(|shell| !shell.is_empty())
+        .unwrap_or_else(|| "/bin/sh".into());
+    let shell = interactive_shell(&shell, directory.path(), &fd, &kubeconfig)?;
     let guard = create_file(&fd, GUARD)?;
     write_selection(&fd, sources, &id, &config, None)?;
 
@@ -521,6 +532,29 @@ mod tests {
     use std::fs;
 
     use super::*;
+
+    #[test]
+    fn nushell_restores_kubeconfig_with_an_interactive_startup_command() {
+        let directory = tempfile::tempdir().unwrap();
+        let fd = open_directory(directory.path()).unwrap();
+        let kubeconfig = directory.path().join(CONFIG);
+        let command = interactive_shell(
+            OsStr::new("nu"),
+            directory.path(),
+            &fd,
+            kubeconfig.as_os_str(),
+        )
+        .unwrap();
+        let args: Vec<_> = command.get_args().collect();
+        assert_eq!(args[0], "--execute");
+        assert!(
+            args[1]
+                .to_string_lossy()
+                .contains("$env.KUBECONFIG = $env.KSHIFT_KUBECONFIG")
+        );
+        assert_eq!(args[2], "-i");
+        assert!(fs::read_dir(directory.path()).unwrap().next().is_none());
+    }
 
     fn fixture_session() -> (tempfile::TempDir, Session) {
         let temporary = tempfile::tempdir().unwrap();
