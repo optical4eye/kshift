@@ -379,7 +379,15 @@ else
     unset ZDOTDIR
 fi
 unset KSHIFT_ZDOTDIR
+# macOS /etc/zshrc derives its history path from the temporary ZDOTDIR.
+if [[ ${HISTFILE-} == "$KSHIFT_SESSION/.zsh_history" ]]; then
+    HISTFILE="${ZDOTDIR:-$HOME}/.zsh_history"
+fi
 if [[ -r "${ZDOTDIR-$HOME}/.zshrc" ]]; then source "${ZDOTDIR-$HOME}/.zshrc"; fi
+# Apple Terminal captures the shared history path before the user .zshrc runs.
+if [[ ${SHELL_SESSION_HISTFILE_SHARED-} == "$KSHIFT_SESSION/.zsh_history" && -n ${HISTFILE-} ]]; then
+    SHELL_SESSION_HISTFILE_SHARED="$HISTFILE"
+fi
 "#,
             )?;
             rc.write_all(RESTORE_KUBECONFIG.as_bytes())?;
