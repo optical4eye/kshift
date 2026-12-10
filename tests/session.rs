@@ -41,25 +41,32 @@ fn source_snapshot(root: &Path) -> Vec<u8> {
 fn current_requires_an_active_session() {
     let home = test_home();
     settings(home.path());
-    let output = Command::new(env!("CARGO_BIN_EXE_kshift"))
-        .arg("current")
-        .current_dir(env!("CARGO_MANIFEST_DIR"))
-        .env("HOME", home.path())
-        .env("KUBECONFIG", FIXTURES[0])
-        .env_remove("KSHIFT_CONFIG")
-        .env_remove("KSHIFT_SESSION")
-        .output()
-        .unwrap();
-    assert!(!output.status.success());
-    assert!(output.stdout.is_empty());
-    assert_eq!(output.stderr, b"kshift: no active kshift session\n");
+    for args in [&["current"][..], &["current", "--show-path"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_kshift"))
+            .args(args)
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .env("HOME", home.path())
+            .env("KUBECONFIG", FIXTURES[0])
+            .env_remove("KSHIFT_CONFIG")
+            .env_remove("KSHIFT_SESSION")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        assert_eq!(output.stderr, b"kshift: no active kshift session\n");
+    }
 }
 
 #[test]
 fn ctx_requires_a_terminal() {
     let home = test_home();
     settings(home.path());
-    for args in [&["ctx", "dev"][..], &["ctx"], &[]] {
+    for args in [
+        &["ctx", "dev"][..],
+        &["ctx", "--source", FIXTURES[0]],
+        &["ctx"],
+        &[],
+    ] {
         let output = Command::new(env!("CARGO_BIN_EXE_kshift"))
             .args(args)
             .current_dir(env!("CARGO_MANIFEST_DIR"))
@@ -104,6 +111,7 @@ fn picker_restores_the_terminal_after_cancel_and_before_launch() {
             "test \"$(stty -g)\" = \"$BEFORE\" || exit 42\n",
             "\"$KSHIFT_BIN\" current > \"$HOME/selected\" || exit 43\n",
             "printf 'kubeconfig: {include: []}\\n' > \"$HOME/.config/kshift/kshift.yaml\" || exit 46\n",
+            "test \"$(\"$KSHIFT_BIN\" __complete-contexts)\" = $'dev\\nstaging' || exit 49\n",
             "\"$KSHIFT_BIN\" ctx || exit 47\n",
             "\"$KSHIFT_BIN\" current > \"$HOME/after-cancel\" || exit 48\n",
             "\"$KSHIFT_BIN\" ctx || exit 44\n",
@@ -289,11 +297,14 @@ cmp "$HOME/lock-before" "$KSHIFT_SESSION/session.lock"
 cmp "$HOME/before" "$KUBECONFIG"
 cmp "$HOME/lock-before" "$KSHIFT_SESSION/session.lock"
 printf 'PICKER_CANCELLED\n'
-"$KSHIFT_BIN" ctx staging
+"$KSHIFT_BIN" ctx --source "$TEST_SOURCE_DIR/b.yaml"
 cmp "$HOME/before" "$KUBECONFIG"
 cmp "$HOME/lock-before" "$KSHIFT_SESSION/session.lock"
 printf 'CLI_CANCELLED\n'
-"$KSHIFT_BIN" ctx staging
+"$KSHIFT_BIN" ctx --source="$TEST_SOURCE_DIR/b.yaml"
+test "$("$KSHIFT_BIN" current)" = $'staging\tmonitoring'
+if "$KSHIFT_BIN" ctx --source "$TEST_SOURCE_DIR/a.yaml" 2>"$HOME/current-error"; then exit 32; fi
+grep -q 'no current context is set' "$HOME/current-error"
 test "$("$KSHIFT_BIN" current)" = $'staging\tmonitoring'
 "$KSHIFT_BIN" ctx dev --source "$TEST_SOURCE_DIR/a.yaml"
 "$KSHIFT_BIN" ctx
@@ -847,12 +858,16 @@ test "$inode" != "$(stat -c '%i' "$KUBECONFIG")"
 test "$(cat first-path)" = "$KUBECONFIG"
 "$KSHIFT_BIN" current > first-switched
 test "$(KUBECONFIG="$HOME/outside.yaml" "$KSHIFT_BIN" current)" = $'staging\tmonitoring'
+KUBECONFIG="$HOME/outside.yaml" "$KSHIFT_BIN" current --show-path > reported-path
+cmp first-path reported-path
 ln -s "$KSHIFT_SESSION" "$HOME/kshift-link"
 if KSHIFT_SESSION="$HOME/kshift-link/." KUBECONFIG="$HOME/kshift-link/./kubeconfig.yaml" "$KSHIFT_BIN" ctx dev --source "$TEST_SOURCE_DIR/a.yaml"; then exit 93; fi
 mv "$KUBECONFIG" "$KUBECONFIG.backup"
 ln -s "$HOME/outside.yaml" "$KUBECONFIG"
 if "$KSHIFT_BIN" ctx dev --source "$TEST_SOURCE_DIR/a.yaml"; then exit 92; fi
 if "$KSHIFT_BIN" current; then exit 94; fi
+if "$KSHIFT_BIN" current --show-path > rejected-path; then exit 96; fi
+test ! -s rejected-path
 test -L "$KUBECONFIG"
 touch first-updated
 exit

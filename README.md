@@ -46,7 +46,11 @@ Fuzzy search matches context and group names case-insensitively and highlights m
 | `kshift list` | Lists available contexts and their source files |
 | `kshift ctx development` | Opens or switches to the named context |
 | `kshift ctx development --source /path/to/config.yaml` | Selects a named context from a specific source file |
+| `kshift ctx --source /path/to/config.yaml` | Selects the `current-context` from a discovered source file |
 | `kshift current` | Prints the context and namespace of the active kshift shell |
+| `kshift current --show-path` | Prints the absolute path to the active session's temporary kubeconfig |
+
+When you supply only `--source`, the file must have a valid `current-context`. Protected contexts still require confirmation.
 
 The namespace comes from the selected kubeconfig context. Run `exit` or press Ctrl+D to leave the isolated shell.
 
@@ -98,7 +102,7 @@ The certificate panel checks expiry dates locally for file-based and embedded ce
 
 ## Shell completion
 
-Add the line for your shell to its startup file to complete kshift commands and flags.
+Add the line for your shell to its startup file to complete kshift commands and flags. Press Tab after `kshift ctx` to complete a context name, or after `kshift ctx --source` to complete a file path. Regenerate any previously saved completion script to pick up these bindings.
 
 | Shell | Startup file | Command |
 | --- | --- | --- |
