@@ -398,7 +398,12 @@ fn interactive_shells_load_the_session_and_allow_switching() {
         if shell == "/bin/zsh" {
             fs::write(
                 home.path().join(".zshenv"),
-                "ZDOTDIR=\"$HOME/zsh config\"\n",
+                concat!(
+                    "ZDOTDIR=\"$HOME/zsh config\"\n",
+                    // Simulate the history paths from the macOS startup scripts.
+                    "HISTFILE=\"$KSHIFT_SESSION/.zsh_history\"\n",
+                    "SHELL_SESSION_HISTFILE_SHARED=\"$HISTFILE\"\n",
+                ),
             )
             .unwrap();
         }
@@ -409,7 +414,18 @@ fn interactive_shells_load_the_session_and_allow_switching() {
         };
         fs::write(
             startup,
-            format!("printf '%s\\n' \"$KSHIFT_SESSION\" > \"$HOME/session\"\n{override_config}\n"),
+            format!(
+                "printf '%s\\n' \"$KSHIFT_SESSION\" > \"$HOME/session\"\n{override_config}\n{}",
+                if shell == "/bin/zsh" {
+                    concat!(
+                        "print -r -- \"$HISTFILE\" > \"$HOME/history-before-override\"\n",
+                        "HISTFILE=\"$HOME/custom-history\"\n",
+                        "SAVEHIST=10\n",
+                    )
+                } else {
+                    ""
+                }
+            ),
         )
         .unwrap();
         fs::write(
@@ -427,6 +443,11 @@ exit 0
 
         let mut child = start_shell(shell, "dev", home.path(), home.path());
         let mut stdin = child.stdin.take().unwrap();
+        if shell == "/bin/zsh" {
+            stdin
+                .write_all(b"test \"$SHELL_SESSION_HISTFILE_SHARED\" = \"$HISTFILE\" || exit 47\n")
+                .unwrap();
+        }
         let source = if shell == "/bin/sh" { "." } else { "source" };
         stdin
             .write_all(format!("{source} \"$HOME/check-session\"; exit\n").as_bytes())
@@ -440,6 +461,17 @@ exit 0
             String::from_utf8_lossy(&output.stderr)
         );
         let read = |file| fs::read(home.path().join(file)).unwrap();
+        if shell == "/bin/zsh" {
+            assert_eq!(
+                read("history-before-override"),
+                format!(
+                    "{}\n",
+                    home.path().join("zsh config/.zsh_history").display()
+                )
+                .as_bytes()
+            );
+            assert!(String::from_utf8_lossy(&read("custom-history")).contains("check-session"));
+        }
         assert_eq!(read("before"), b"dev\tdefault\n", "{shell}");
         assert_eq!(read("switched"), b"staging\tmonitoring\n", "{shell}");
         let session = String::from_utf8(read("session")).unwrap();
