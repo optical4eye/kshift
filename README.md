@@ -31,7 +31,7 @@ brew install optical4eye/kshift/kshift
 For versions published on [crates.io](https://crates.io/crates/kshift), install with:
 
 ```sh
-cargo install kshift --locked
+cargo install kshift
 ```
 
 ## Quick start
@@ -99,20 +99,6 @@ Add the line for your shell to its startup file to complete kshift commands and 
 | Bash | `~/.bashrc` | `source <(kshift completion bash)` |
 | Zsh | `~/.zshrc`, after `compinit` | `source <(kshift completion zsh)` |
 | Fish | `~/.config/fish/config.fish` | `kshift completion fish \| source` |
-
-## Development
-
-Docker runs the formatter check, Clippy, and offline tests with Rust 1.100.1. Tests use synthetic kubeconfigs and isolated temporary directories.
-
-```sh
-make test       # Check formatting, lint, and run tests
-make build      # Write the Linux release binary to target/docker/kshift
-make lockfile   # Regenerate Cargo.lock
-```
-
-CI runs on pull requests and pushes to `main`, with Docker checks on Linux and native tests on macOS. To publish a release, push a `vX.Y.Z` tag that matches the version in `Cargo.toml`. Linux release builds use Docker and macOS release builds run on macOS.
-
-For the first crates.io publication, run `cargo publish --dry-run --locked` from the release commit, then publish manually with `cargo login` and `cargo publish --locked`. On crates.io, configure [Trusted Publishing](https://crates.io/docs/trusted-publishing) for `optical4eye/kshift`, workflow `release.yml`, and GitHub environment `release`. Set the GitHub Actions repository variable `PUBLISH_CRATES_IO` to `true` for subsequent releases. The workflow then publishes to crates.io after uploading the GitHub release assets.
 
 ## Acknowledgements
 
