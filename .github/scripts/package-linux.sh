@@ -25,7 +25,7 @@ Architecture: $deb_arch
 Maintainer: kshift maintainers <${GITHUB_REPOSITORY_OWNER_ID}+${GITHUB_REPOSITORY_OWNER}@users.noreply.github.com>
 Section: utils
 Priority: optional
-Depends: libc6 (>= 2.36), libgcc-s1
+Depends: libc6 (>= 2.39), libgcc-s1
 Description: Manage local Kubernetes contexts
 EOF
 dpkg-deb --root-owner-group --build "$deb_dir" "$output/kshift_${version}-1_${deb_arch}.deb"

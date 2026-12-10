@@ -241,7 +241,7 @@ fn start_shell(
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("XDG_DATA_HOME", home.join(".local/share"))
         .env("ZDOTDIR", home)
-    .env("ENV", home.join(".shrc"))
+        .env("ENV", home.join(".shrc"))
         .env_remove("BASH_ENV")
         .env_remove("KSHIFT_CONFIG")
         .env_remove("KSHIFT_SESSION")
@@ -452,6 +452,54 @@ exit 0
             "{shell}"
         );
     }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn nushell_loads_its_profile_and_keeps_the_session_isolated() {
+    use std::io::Write;
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let originals = source_snapshot(root);
+    let home = test_home();
+    let config = home.path().join(".config/nushell");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("config.nu"),
+        r#"$env.KUBECONFIG = 'foreign.yaml'
+$env.KSHIFT_TEST_PROFILE = 'loaded'
+"#,
+    )
+    .unwrap();
+    let check = home.path().join("check-session.nu");
+    fs::write(
+        &check,
+        r#"if ($env.KSHIFT_TEST_PROFILE? != 'loaded') { exit 41 }
+if ($env.KUBECONFIG != ($env.KSHIFT_SESSION | path join 'kubeconfig.yaml')) { exit 42 }
+if ('KSHIFT_KUBECONFIG' in $env) { exit 43 }
+if ((^$env.KSHIFT_BIN current | str trim) != ('dev' + (char tab) + 'default')) { exit 44 }
+^$env.KSHIFT_BIN ctx staging
+if ((^$env.KSHIFT_BIN current | str trim) != ('staging' + (char tab) + 'monitoring')) { exit 45 }
+$env.KSHIFT_SESSION | save --force ($env.HOME | path join 'session')
+exit 0
+"#,
+    )
+    .unwrap();
+    let mut child = start_shell("nu", "dev", home.path(), home.path());
+    writeln!(child.stdin.take().unwrap(), "source {check:?}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}\n{}\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let session = fs::read_to_string(home.path().join("session")).unwrap();
+    let session = Path::new(session.trim());
+    assert!(session.starts_with(home.path()));
+    assert!(!session.exists());
+    assert_eq!(source_snapshot(root), originals);
 }
 
 #[cfg(target_os = "linux")]
