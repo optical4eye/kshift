@@ -620,7 +620,8 @@ mod tests {
         fs::create_dir_all(&runtime).unwrap();
         let home = tempfile::tempdir_in(runtime).unwrap();
         let fixture = tests.join("fixtures/certificates/ca.pem");
-        fs::copy(&fixture, home.path().join("oidc.pem")).unwrap();
+        let oidc_ca = home.path().join("oidc.pem");
+        fs::copy(&fixture, &oidc_ca).unwrap();
         let data = STANDARD.encode(fs::read(fixture).unwrap());
         let first = home.path().join("first.yaml");
         let second = home.path().join("second.yaml");
@@ -632,9 +633,12 @@ mod tests {
         .unwrap();
         let sources = env::join_paths([&first, &second, &broken]).unwrap();
         let now = 1_820_000_000;
-        for oidc in [
-            "idp-certificate-authority: oidc.pem".into(),
-            format!("idp-certificate-authority-data: {data}"),
+        for (oidc, expected_ca) in [
+            (
+                "idp-certificate-authority: oidc.pem".into(),
+                Some(oidc_ca.as_path()),
+            ),
+            (format!("idp-certificate-authority-data: {data}"), None),
         ] {
             fs::write(&first, format!(
                 "contexts: [{{name: same, context: {{cluster: shared, user: shared}}}}]\nclusters: [{{name: shared, cluster: {{server: 'https://first', certificate-authority: oidc.pem}}}}]\nusers:\n- name: shared\n  user:\n    client-certificate-data: {data}\n    auth-provider:\n      name: oidc\n      config:\n        {oidc}\n"
@@ -678,6 +682,26 @@ mod tests {
                 );
                 assert_eq!(resolved.certificates(&context.id.source, now), certs);
             }
+            let session = config.select(&contexts[0].id).unwrap();
+            let provider = session.auth_infos[0]
+                .auth_info
+                .as_ref()
+                .unwrap()
+                .auth_provider
+                .as_ref()
+                .unwrap();
+            assert_eq!(provider.name, "oidc");
+            assert_eq!(
+                provider
+                    .config
+                    .get("idp-certificate-authority")
+                    .map(Path::new),
+                expected_ca
+            );
+            assert_eq!(
+                provider.config.get("idp-certificate-authority-data"),
+                expected_ca.is_none().then_some(&data)
+            );
             assert!(
                 config
                     .select(&contexts[2].id)
