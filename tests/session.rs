@@ -847,8 +847,11 @@ test "$("$KSHIFT_BIN" current)" = $'dev\tdefault'
 snapshot_sources > source-after
 cmp source-baseline source-after
 "$KSHIFT_BIN" ctx dev --source "$TEST_SOURCE_DIR/b.yaml" </dev/null
-grep -q '127.0.0.1:26443' "$KUBECONFIG"
-! grep -q '127.0.0.1:16443' "$KUBECONFIG"
+grep -Fq '127.0.0.1:26443' "$KUBECONFIG"
+if grep -Fq '127.0.0.1:16443' "$KUBECONFIG"; then
+    echo 'previous cluster address remains in the session kubeconfig' >&2
+    exit 1
+fi
 until [ -f second-ready ]; do sleep 0.02; done
 inode=$(stat -c '%i' "$KUBECONFIG")
 "$KSHIFT_BIN" ctx staging </dev/null

@@ -1,19 +1,28 @@
-FROM rust:1.100.1-trixie AS dependencies
+FROM rust:1.100.1-trixie AS base
 WORKDIR /src
+
+FROM base AS manifest
 COPY Cargo.* ./
-COPY src/ src/
+# Cargo needs the entry points to discover both targets before fetching.
+RUN mkdir src && touch src/lib.rs src/main.rs
+
+FROM manifest AS dependencies
+RUN cargo fetch --locked
+
+FROM manifest AS lockfile-update
 RUN cargo fetch
 
 FROM scratch AS lockfile
-COPY --from=dependencies /src/Cargo.lock /Cargo.lock
+COPY --from=lockfile-update /src/Cargo.lock /Cargo.lock
 
 FROM dependencies AS release
+COPY src/ src/
 RUN --network=none cargo build --offline --locked --release
 
 FROM scratch AS binary
 COPY --from=release /src/target/release/kshift /kshift
 
-FROM dependencies AS test
+FROM base AS test
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl gpg \
     && curl -fsSL https://download.opensuse.org/repositories/shells:/fish:/release:/4/Debian_13/Release.key -o /etc/apt/keyrings/fish.asc \
@@ -28,8 +37,10 @@ RUN apt-get update \
     && rm -f /tmp/nushell.asc \
     && rm -rf /var/lib/apt/lists/*
 RUN rustup component add rustfmt clippy
-COPY tests/fixtures/ tests/fixtures/
-COPY tests/*.rs tests/
+COPY --from=dependencies /usr/local/cargo/ /usr/local/cargo/
+COPY Cargo.* ./
+COPY src/ src/
+COPY tests/ tests/
 RUN --network=none cargo fmt --all -- --check
 RUN --network=none cargo clippy --offline --locked --all-targets --all-features -- -D warnings
 RUN --network=none cargo test --offline --locked --all-features
