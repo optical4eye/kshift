@@ -804,7 +804,7 @@ fn context_switches_stay_in_the_active_session() {
     fs::create_dir_all(&runtime).unwrap();
     let home = tempfile::tempdir_in(runtime).unwrap();
     let outside = home.path().join("outside.yaml");
-    let original = fs::read(root.join(FIXTURES[0])).unwrap();
+    let original = fs::read(root.join(FIXTURES[1])).unwrap();
     fs::write(&outside, &original).unwrap();
 
     let mut first = start_shell("/bin/bash", "dev", home.path(), home.path());
@@ -843,6 +843,8 @@ snapshot_sources > source-after
 cmp source-baseline source-after
 if "$KSHIFT_BIN" ctx missing; then exit 90; fi
 if "$KSHIFT_BIN" ctx dev </dev/null; then exit 95; fi
+if "$KSHIFT_BIN" ctx --source "$HOME/outside.yaml" 2> outside-error; then exit 97; fi
+grep -Fq 'is not a discovered source' outside-error
 test "$("$KSHIFT_BIN" current)" = $'dev\tdefault'
 snapshot_sources > source-after
 cmp source-baseline source-after
