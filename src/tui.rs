@@ -22,18 +22,36 @@ struct Picker<'a> {
     contexts: &'a [ContextSummary],
     config: &'a Sources,
     active: Option<&'a ContextId>,
+    duplicates: HashSet<&'a str>,
+}
+
+impl<'a> Picker<'a> {
+    fn new(
+        theme: &'static Palette,
+        contexts: &'a [ContextSummary],
+        config: &'a Sources,
+        active: Option<&'a ContextId>,
+    ) -> Self {
+        let mut names = HashSet::new();
+        let duplicates = contexts
+            .iter()
+            .map(|context| context.id.name.as_str())
+            .filter(|name| !names.insert(*name))
+            .collect();
+        Self {
+            theme,
+            contexts,
+            config,
+            active,
+            duplicates,
+        }
+    }
 }
 
 struct ContextGroup<'a> {
     name: &'a str,
     automatic: bool,
     contexts: Vec<&'a ContextSummary>,
-}
-
-struct SearchMatch {
-    score: u32,
-    indices: Vec<u32>,
-    byte_offsets: bool,
 }
 
 fn context_groups<'a>(
@@ -111,8 +129,9 @@ impl<'a> Row<'a> {
 struct Results<'a> {
     count: usize,
     rows: Vec<Row<'a>>,
-    context_matches: HashMap<&'a ContextId, SearchMatch>,
-    group_matches: HashMap<usize, SearchMatch>,
+    pattern: Option<Pattern>,
+    positions: Vec<usize>,
+    visual_rows: Vec<Option<usize>>,
 }
 
 impl<'a> Results<'a> {
@@ -133,31 +152,19 @@ impl<'a> Results<'a> {
         });
         let searching = pattern.is_some();
         let mut buffer = Vec::new();
-        let mut indices = Vec::new();
-        let mut match_name = |name: &str| {
-            let pattern = pattern.as_ref()?;
-            let name = Utf32Str::new(name, &mut buffer);
-            indices.clear();
-            let score = pattern.indices(name, matcher, &mut indices)?;
-            indices.sort_unstable();
-            indices.dedup();
-            Some(SearchMatch {
-                score,
-                indices: indices.clone(),
-                byte_offsets: name.is_ascii(),
-            })
+        let mut score = |name: &str| {
+            pattern
+                .as_ref()?
+                .score(Utf32Str::new(name, &mut buffer), matcher)
         };
-        let context_matches: HashMap<_, _> = if searching {
+        let scores: HashMap<_, _> = if searching {
             contexts
                 .iter()
-                .filter_map(|context| {
-                    match_name(&context.id.name).map(|found| (&context.id, found))
-                })
+                .filter_map(|context| score(&context.id.name).map(|score| (&context.id, score)))
                 .collect()
         } else {
             HashMap::new()
         };
-        let mut group_matches = HashMap::new();
         let mut rows = Vec::new();
         let sections = groups
             .iter()
@@ -165,26 +172,21 @@ impl<'a> Results<'a> {
             .map(Some)
             .chain(groups.is_empty().then_some(None));
         for section in sections {
-            let found = section.and_then(|(_, group)| match_name(group.name));
-            let mut candidates: Vec<_> = match section {
-                Some((_, group)) => group.contexts.clone(),
-                None => contexts.iter().collect(),
-            };
+            let mut candidates = section.map_or_else(
+                || contexts.iter().collect(),
+                |(_, group)| group.contexts.clone(),
+            );
             if searching {
-                if found.is_none() {
-                    candidates.retain(|context| context_matches.contains_key(&context.id));
+                let group_matches = section.and_then(|(_, group)| score(group.name)).is_some();
+                if !group_matches {
+                    candidates.retain(|context| scores.contains_key(&context.id));
                 }
-                candidates.sort_by_key(|context| {
-                    Reverse(context_matches.get(&context.id).map(|found| found.score))
-                });
+                candidates.sort_by_cached_key(|context| Reverse(scores.get(&context.id).copied()));
             }
             if candidates.is_empty() {
                 continue;
             }
             let parent = if let Some((index, group)) = section {
-                if let Some(found) = found {
-                    group_matches.insert(index, found);
-                }
                 let expanded = searching || !collapsed.contains(&index);
                 rows.push(Row::Group {
                     index,
@@ -216,11 +218,21 @@ impl<'a> Results<'a> {
                 .collect::<HashSet<_>>()
                 .len()
         };
+        let mut positions = Vec::with_capacity(rows.len());
+        let mut visual_rows = Vec::with_capacity(rows.len());
+        for (index, row) in rows.iter().enumerate() {
+            if index > 0 && matches!(row, Row::Group { .. }) {
+                visual_rows.push(None);
+            }
+            positions.push(visual_rows.len());
+            visual_rows.push(Some(index));
+        }
         Self {
             count,
             rows,
-            context_matches,
-            group_matches,
+            pattern,
+            positions,
+            visual_rows,
         }
     }
 
@@ -276,12 +288,12 @@ pub(crate) fn pick_with_settings(
     };
     let config = Sources::load(sources)?;
     let contexts = config.contexts();
-    let picker = Picker {
-        theme: settings.theme,
-        contexts: &contexts,
-        config: &config,
-        active: session.as_ref().map(|(id, _, _)| id),
-    };
+    let picker = Picker::new(
+        settings.theme,
+        &contexts,
+        &config,
+        session.as_ref().map(|(id, _, _)| id),
+    );
     with_terminal(|terminal| choose(terminal, &picker, &settings.groups))?
         .map(|id| config.select(&id).map(|config| (id, config)))
         .transpose()
@@ -468,6 +480,7 @@ fn choose(
                     picker,
                     &results,
                     &mut list,
+                    &mut matcher,
                     View {
                         query: &query,
                         details,
@@ -579,6 +592,7 @@ fn draw(
     picker: &Picker<'_>,
     results: &Results<'_>,
     list: &mut ListState,
+    matcher: &mut Matcher,
     view: View<'_>,
 ) -> u16 {
     let theme = picker.theme;
@@ -693,7 +707,7 @@ fn draw(
     } else {
         content
     };
-    let page_size = draw_contexts(frame, picker, results, list, names);
+    let page_size = draw_contexts(frame, picker, results, list, matcher, names);
 
     draw_shortcuts(
         theme,
@@ -792,6 +806,7 @@ fn draw_contexts(
     picker: &Picker<'_>,
     results: &Results<'_>,
     list: &mut ListState,
+    matcher: &mut Matcher,
     area: Rect,
 ) -> u16 {
     let theme = picker.theme;
@@ -804,36 +819,61 @@ fn draw_contexts(
         return area.height;
     }
 
-    let mut names = HashSet::new();
-    let duplicates: HashSet<_> = picker
-        .contexts
-        .iter()
-        .map(|context| context.id.name.as_str())
-        .filter(|name| !names.insert(*name))
-        .collect();
-    let mut positions = Vec::with_capacity(results.rows.len());
-    let mut items = Vec::new();
-    for (index, entry) in results.rows.iter().enumerate() {
-        if index > 0 && matches!(entry, Row::Group { .. }) {
-            items.push(ListItem::new(""));
+    let height = usize::from(area.height);
+    let len = results.visual_rows.len();
+    let selected = list
+        .selected()
+        .and_then(|index| results.positions.get(index).copied());
+    let mut offset = list.offset().min(len.saturating_sub(height));
+    if !area.is_empty()
+        && let Some(selected) = selected
+    {
+        offset = offset.clamp((selected + 1).saturating_sub(height), selected);
+    }
+    *list.offset_mut() = offset;
+    let visible = &results.visual_rows[offset..(offset + height).min(len)];
+    if area.is_empty() {
+        return visible.iter().flatten().count() as u16;
+    }
+    let mut buffer = Vec::new();
+    let mut indices = Vec::new();
+    let mut highlight = |name: &str, regular, matched| {
+        indices.clear();
+        let found = results.pattern.as_ref().and_then(|pattern| {
+            let name = Utf32Str::new(name, &mut buffer);
+            pattern.indices(name, matcher, &mut indices)?;
+            Some(name.is_ascii())
+        });
+        if let Some(byte_offsets) = found {
+            indices.sort_unstable();
+            indices.dedup();
+            highlighted_name(name, &indices, byte_offsets, regular, matched)
+        } else {
+            highlighted_name(name, &[], false, regular, matched)
         }
-        positions.push(items.len());
+    };
+    let mut items = Vec::with_capacity(visible.len());
+    for &index in visible {
+        let Some(index) = index else {
+            items.push(ListItem::new(""));
+            continue;
+        };
+        let entry = &results.rows[index];
         let selected = list.selected() == Some(index);
         let spans = match entry {
             Row::Group {
-                index,
                 name,
                 automatic,
                 expanded,
                 count,
+                ..
             } => {
                 let style = Style::default()
                     .fg(theme.group_color(name, *automatic))
                     .add_modifier(Modifier::BOLD);
                 let mut spans = vec![Span::styled(if *expanded { "▾ " } else { "▸ " }, style)];
-                spans.extend(highlighted_name(
+                spans.extend(highlight(
                     name,
-                    results.group_matches.get(index),
                     style,
                     style.fg(theme.accent).add_modifier(Modifier::UNDERLINED),
                 ));
@@ -864,13 +904,8 @@ fn draw_contexts(
                     Span::styled(marker, style),
                 ];
                 let name = &context.id.name;
-                spans.extend(highlighted_name(
-                    name,
-                    results.context_matches.get(&context.id),
-                    style,
-                    style.fg(theme.accent),
-                ));
-                if duplicates.contains(name.as_str()) {
+                spans.extend(highlight(name, style, style.fg(theme.accent)));
+                if picker.duplicates.contains(name.as_str()) {
                     let source = context
                         .id
                         .source
@@ -886,44 +921,36 @@ fn draw_contexts(
         };
         items.push(ListItem::new(Line::from(spans)));
     }
-    let mut visual = ListState::default()
-        .with_offset(
-            list.offset()
-                .min(items.len().saturating_sub(usize::from(area.height))),
-        )
-        .with_selected(
-            list.selected()
-                .and_then(|index| positions.get(index).copied()),
-        );
+    let mut visual = ListState::default().with_selected(
+        selected
+            .and_then(|index| index.checked_sub(offset))
+            .filter(|&index| index < visible.len()),
+    );
     frame.render_stateful_widget(
         List::new(items).highlight_style(Style::default().bg(theme.surface)),
         area,
         &mut visual,
     );
-    *list.offset_mut() = visual.offset();
-    let bottom = visual.offset() + usize::from(area.height);
-    positions
-        .iter()
-        .filter(|&&position| (visual.offset()..bottom).contains(&position))
-        .count() as u16
+    visible.iter().flatten().count() as u16
 }
 
 fn highlighted_name(
     name: &str,
-    found: Option<&SearchMatch>,
+    indices: &[u32],
+    byte_offsets: bool,
     regular: Style,
     matched: Style,
 ) -> Vec<Span<'static>> {
-    let Some(found) = found.filter(|found| !found.indices.is_empty()) else {
+    if indices.is_empty() {
         return vec![Span::styled(name.escape_debug().to_string(), regular)];
-    };
+    }
     let text = Span::raw(name);
     let mut spans = Vec::new();
     let mut run_start = 0;
     let mut run_style = regular;
     let mut end = 0;
     let mut index = 0;
-    let mut matches = found.indices.iter().copied().peekable();
+    let mut matches = indices.iter().copied().peekable();
     let mut set_style = |start, style| {
         if style != run_style {
             if run_start < start {
@@ -945,7 +972,7 @@ fn highlighted_name(
             set_style(end, regular);
         }
         end = start + symbol.len();
-        let range = if found.byte_offsets {
+        let range = if byte_offsets {
             start..end
         } else {
             index..index + 1
@@ -1321,12 +1348,7 @@ mod tests {
     fn picker_aligns_shared_markers_and_highlights_the_active_source() {
         let config = fixture_sources();
         let contexts = config.contexts();
-        let picker = Picker {
-            theme: &MOCHA,
-            contexts: &contexts,
-            config: &config,
-            active: Some(&contexts[1].id),
-        };
+        let picker = Picker::new(&MOCHA, &contexts, &config, Some(&contexts[1].id));
         let mut matcher = Matcher::new(Config::DEFAULT);
         let results = Results::new(&contexts, &[], &HashSet::new(), "DV", &mut matcher);
         let mut terminal = test_terminal(80, 20);
@@ -1338,6 +1360,7 @@ mod tests {
                         &picker,
                         &results,
                         &mut ListState::default().with_selected(Some(selected)),
+                        &mut Matcher::new(Config::DEFAULT),
                         View {
                             query: "DV",
                             details: false,
@@ -1398,7 +1421,6 @@ mod tests {
         assert_eq!(matches.count, 1);
         let context = matches.rows[0].context().unwrap();
         assert_eq!(context.id.name, "staging");
-        assert_eq!(matches.context_matches[&context.id].indices, [0, 1, 3]);
         assert_eq!(
             Results::new(&contexts, &[], &collapsed, "zzz", &mut matcher).count,
             0
@@ -1420,9 +1442,22 @@ mod tests {
 
         contexts[0].id.name = "監e\u{301}-視".into();
         let matches = Results::new(&contexts, &[], &collapsed, "監視", &mut matcher);
+        let name = &contexts[0].id.name;
+        let mut buffer = Vec::new();
+        let mut indices = Vec::new();
+        let text = Utf32Str::new(name, &mut buffer);
+        assert!(
+            matches
+                .pattern
+                .as_ref()
+                .unwrap()
+                .indices(text, &mut matcher, &mut indices)
+                .is_some()
+        );
         let spans = highlighted_name(
-            &contexts[0].id.name,
-            matches.context_matches.get(&contexts[0].id),
+            name,
+            &indices,
+            text.is_ascii(),
             Style::default(),
             Style::default().fg(MOCHA.accent),
         );
@@ -1444,9 +1479,22 @@ mod tests {
 
         contexts[0].id.name = "e\u{301}-dev".into();
         let matches = Results::new(&contexts, &[], &collapsed, "e-", &mut matcher);
+        let name = &contexts[0].id.name;
+        let mut buffer = Vec::new();
+        let mut indices = Vec::new();
+        let text = Utf32Str::new(name, &mut buffer);
+        assert!(
+            matches
+                .pattern
+                .as_ref()
+                .unwrap()
+                .indices(text, &mut matcher, &mut indices)
+                .is_some()
+        );
         let spans = highlighted_name(
-            &contexts[0].id.name,
-            matches.context_matches.get(&contexts[0].id),
+            name,
+            &indices,
+            text.is_ascii(),
             Style::default(),
             Style::default().fg(MOCHA.accent),
         );
@@ -1500,7 +1548,6 @@ mod tests {
         );
         let by_group = Results::new(&contexts, &groups, &collapsed, "PLTF", &mut matcher);
         assert_eq!(by_group.count, 3);
-        assert!(by_group.context_matches.is_empty());
         assert_eq!(
             ids(&by_group),
             [
@@ -1531,14 +1578,8 @@ mod tests {
                 (2, contexts[0].id.clone()),
             ]
         );
-        assert_eq!(overlap.group_matches[&1].indices, [0, 1, 2]);
 
-        let picker = Picker {
-            theme: &MOCHA,
-            contexts: &contexts,
-            config: &config,
-            active: None,
-        };
+        let picker = Picker::new(&MOCHA, &contexts, &config, None);
         let mut terminal = test_terminal(80, 20);
         let frame = terminal
             .draw(|frame| {
@@ -1547,6 +1588,7 @@ mod tests {
                     &picker,
                     &overlap,
                     &mut ListState::default(),
+                    &mut matcher,
                     frame.area(),
                 );
             })
@@ -1583,6 +1625,64 @@ mod tests {
                 },
             ]
         ));
+    }
+
+    #[test]
+    fn scrolling_and_resizing_keep_group_separators_and_highlight_visible_matches() {
+        let config = fixture_sources();
+        let mut contexts = config.contexts();
+        contexts[0].id.name = "監視".into();
+        contexts[2].id.name = "監視".into();
+        let picker = Picker::new(&MOCHA, &contexts, &config, Some(&contexts[2].id));
+        let groups = [
+            ContextGroup {
+                name: "First",
+                automatic: false,
+                contexts: vec![&contexts[0]],
+            },
+            ContextGroup {
+                name: "Second",
+                automatic: false,
+                contexts: vec![&contexts[2]],
+            },
+        ];
+        let mut matcher = Matcher::new(Config::DEFAULT);
+        let results = Results::new(&contexts, &groups, &HashSet::new(), "監", &mut matcher);
+        let mut list = ListState::default().with_selected(Some(1));
+        let mut terminal = test_terminal(40, 2);
+        let mut draw_list = |list: &mut ListState, height| {
+            terminal.backend_mut().resize(40, height);
+            terminal.autoresize().unwrap();
+            let mut page_size = 0;
+            let frame = terminal
+                .draw(|frame| {
+                    page_size =
+                        draw_contexts(frame, &picker, &results, list, &mut matcher, frame.area());
+                })
+                .unwrap();
+            (page_size, frame.buffer.clone())
+        };
+
+        let (page_size, first) = draw_list(&mut list, 2);
+        assert_eq!((list.offset(), page_size), (0, 2));
+        assert!(!lines(&first).iter().any(|row| row.contains("b.yaml")));
+
+        list.select(Some(list.selected().unwrap() + usize::from(page_size)));
+        let (page_size, second) = draw_list(&mut list, 2);
+        assert_eq!((list.offset(), page_size), (3, 2));
+        let rows = lines(&second);
+        assert!(rows[1].contains("› 監") && rows[1].contains(" · b.yaml"));
+        let matched = second.cell((4, 1)).unwrap();
+        assert_eq!((matched.fg, matched.bg), (MOCHA.accent, MOCHA.surface));
+
+        let (page_size, resized) = draw_list(&mut list, 4);
+        assert_eq!((list.offset(), page_size), (1, 3));
+        assert!(lines(&resized)[1].trim().is_empty());
+
+        list.select(Some(list.selected().unwrap() - usize::from(page_size)));
+        let (page_size, first) = draw_list(&mut list, 2);
+        assert_eq!((list.offset(), page_size), (0, 2));
+        assert!(lines(&first)[0].contains("First"));
     }
 
     #[test]
@@ -1639,12 +1739,7 @@ mod tests {
         let results = Results::new(&contexts, &[], &HashSet::new(), "stg", &mut matcher);
         let mut list = ListState::default().with_selected(Some(0));
         for theme in [Theme::CatppuccinMocha, Theme::TokyoNight, Theme::Dracula] {
-            let picker = Picker {
-                theme: theme.palette(),
-                contexts: &contexts,
-                config: &config,
-                active: Some(&contexts[0].id),
-            };
+            let picker = Picker::new(theme.palette(), &contexts, &config, Some(&contexts[0].id));
             let mut terminal = test_terminal(100, 24);
             for (width, height, details) in [
                 (100, 24, false),
@@ -1664,6 +1759,7 @@ mod tests {
                             &picker,
                             &results,
                             &mut list,
+                            &mut Matcher::new(Config::DEFAULT),
                             View {
                                 query: "stg",
                                 details,
@@ -1721,12 +1817,7 @@ mod tests {
         );
         let mut terminal = test_terminal(36, 12);
         for (active, right) in [(Some(&active), "…"), (None, "Current: None")] {
-            let picker = Picker {
-                theme: &MOCHA,
-                contexts: &contexts,
-                config: &config,
-                active,
-            };
+            let picker = Picker::new(&MOCHA, &contexts, &config, active);
             let frame = terminal
                 .draw(|frame| {
                     draw(
@@ -1734,6 +1825,7 @@ mod tests {
                         &picker,
                         &results,
                         &mut ListState::default().with_selected(Some(0)),
+                        &mut Matcher::new(Config::DEFAULT),
                         View {
                             query: "stg",
                             details: false,
@@ -1783,12 +1875,7 @@ mod tests {
         );
         let config = fixture_sources();
         let contexts = config.contexts();
-        let picker = Picker {
-            theme: &MOCHA,
-            contexts: &contexts,
-            config: &config,
-            active: None,
-        };
+        let picker = Picker::new(&MOCHA, &contexts, &config, None);
         let results = Results::new(
             &contexts,
             &[],
@@ -1805,6 +1892,7 @@ mod tests {
                     &picker,
                     &results,
                     &mut list,
+                    &mut Matcher::new(Config::DEFAULT),
                     View {
                         query: "stg",
                         details: true,
@@ -1834,12 +1922,7 @@ mod tests {
     fn details_use_value_columns_until_the_panel_is_too_narrow() {
         let config = fixture_sources();
         let contexts = config.contexts();
-        let picker = Picker {
-            theme: &MOCHA,
-            contexts: &contexts,
-            config: &config,
-            active: None,
-        };
+        let picker = Picker::new(&MOCHA, &contexts, &config, None);
         let staging = contexts
             .iter()
             .find(|context| context.id.name == "staging")
@@ -1935,12 +2018,7 @@ users:
         .unwrap();
         let config = Sources::load(source.as_os_str()).unwrap();
         let contexts = config.contexts();
-        let picker = Picker {
-            theme: &MOCHA,
-            contexts: &contexts,
-            config: &config,
-            active: None,
-        };
+        let picker = Picker::new(&MOCHA, &contexts, &config, None);
         let groups = [ContextGroup {
             name: "demo",
             automatic: false,
@@ -1963,6 +2041,7 @@ users:
                         &picker,
                         &results,
                         &mut list,
+                        &mut Matcher::new(Config::DEFAULT),
                         View {
                             query: &name,
                             details: true,
@@ -1989,6 +2068,7 @@ users:
                     &picker,
                     &results,
                     &mut list,
+                    &mut Matcher::new(Config::DEFAULT),
                     View {
                         query: &name,
                         details: true,
