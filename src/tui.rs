@@ -1235,7 +1235,7 @@ fn certificate_line(theme: &Palette, status: Status, width: u16) -> Line<'static
         ),
         Status::NotConfigured => ("Not configured".into(), theme.muted),
         Status::NotYetValid => ("Not yet valid".into(), theme.muted),
-        Status::Unknown => ("Unknown".into(), theme.muted),
+        Status::Unknown | Status::UnsupportedExec => ("Unknown".into(), theme.muted),
     };
     let label = if Span::raw(&label).width() > usize::from(width) {
         match status {

@@ -37,6 +37,89 @@ fn source_snapshot(root: &Path) -> Vec<u8> {
     output.stdout
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn doctor_checks_sources_independently_without_side_effects() {
+    let home = test_home();
+    let root = home.path();
+    let sources = root.join("tests/fixtures");
+    let settings = root.join("settings.yaml");
+    let temporary = root.join("tmp");
+    fs::create_dir_all(&sources).unwrap();
+    fs::create_dir(&temporary).unwrap();
+    fs::write(
+        &settings,
+        "kubeconfig: {include: ['tests/fixtures/*.yaml']}",
+    )
+    .unwrap();
+    let mut doctor = Command::new(env!("CARGO_BIN_EXE_kshift"));
+    doctor
+        .arg("doctor")
+        .current_dir(&sources)
+        .env("HOME", root)
+        .env("TMPDIR", &temporary)
+        .env("KSHIFT_CONFIG", &settings)
+        .env_remove("KSHIFT_SESSION")
+        .env("KUBECONFIG", root.join("foreign.yaml"));
+    fs::write(root.join("foreign.yaml"), "invalid: [").unwrap();
+    let mut run = |code| {
+        let before = source_snapshot(root);
+        let output = doctor.output().unwrap();
+        assert_eq!(output.status.code(), Some(code), "{output:?}");
+        assert_eq!(source_snapshot(root), before);
+        assert!(fs::read_dir(&temporary).unwrap().next().is_none());
+        assert!(output.stderr.is_empty());
+        let report = String::from_utf8(output.stdout).unwrap();
+        assert!(!report.contains("secret-marker"));
+        report
+    };
+    let healthy = r#"
+contexts: [{name: dev, context: {cluster: shared, user: shared}}]
+clusters: [{name: shared, cluster: {server: 'https://fixture'}}]
+users:
+- name: shared
+  user:
+    exec:
+      apiVersion: client.authentication.k8s.io/v1
+      command: /usr/bin/touch
+      args: [secret-marker]
+"#;
+    for path in ["one.yaml", "two.yaml"] {
+        fs::write(sources.join(path), healthy).unwrap();
+    }
+    assert!(run(0).contains("Sources: 2  Contexts: 2  Errors: 0  Warnings: 0"));
+    fs::write(sources.join("ca.pem"), "secret-marker").unwrap();
+    fs::write(
+        sources.join("one.yaml"),
+        healthy.replace("server:", "certificate-authority: ca.pem, server:"),
+    )
+    .unwrap();
+    assert!(run(2).contains("Cluster CA could not be inspected"));
+
+    fs::write(sources.join("bad.yaml"), "token: [secret-marker").unwrap();
+    fs::write(
+        sources.join("missing.yaml"),
+        "contexts:
+- {name: dev, context: {cluster: shared}}
+- {name: other, context: {cluster: local, user: shared}}
+- {name: key, context: {cluster: local, user: local}}
+clusters: [{name: local, cluster: {server: 'https://fixture'}}]
+users: [{name: local, user: {client-key: missing.key}}]",
+    )
+    .unwrap();
+    let report = run(1);
+    for expected in [
+        "invalid kubeconfig",
+        "no usable cluster",
+        "no usable user",
+        "missing.key",
+        "✓ \"dev\"",
+        "Sources: 4  Contexts: 5  Errors: 4  Warnings: 1",
+    ] {
+        assert!(report.contains(expected), "{report}");
+    }
+}
+
 #[test]
 fn current_requires_an_active_session() {
     let home = test_home();
@@ -112,6 +195,8 @@ fn picker_restores_the_terminal_after_cancel_and_before_launch() {
             "\"$KSHIFT_BIN\" current > \"$HOME/selected\" || exit 43\n",
             "printf 'kubeconfig: {include: []}\\n' > \"$HOME/.config/kshift/kshift.yaml\" || exit 46\n",
             "test \"$(\"$KSHIFT_BIN\" __complete-contexts)\" = $'dev\\nstaging' || exit 49\n",
+            "\"$KSHIFT_BIN\" doctor > \"$HOME/report\"; test $? = 2 || exit 50\n",
+            "grep -q 'Sources: 3  Contexts: 3  Errors: 0' \"$HOME/report\" || exit 51\n",
             "\"$KSHIFT_BIN\" ctx || exit 47\n",
             "\"$KSHIFT_BIN\" current > \"$HOME/after-cancel\" || exit 48\n",
             "\"$KSHIFT_BIN\" ctx || exit 44\n",

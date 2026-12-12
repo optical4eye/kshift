@@ -44,6 +44,7 @@ Fuzzy search matches context and group names case-insensitively and highlights m
 | --- | --- |
 | `kshift` or `kshift ctx` | Opens the interactive context picker |
 | `kshift list` | Lists available contexts and their source files |
+| `kshift doctor` | Checks settings, context dependencies and certificates offline |
 | `kshift ctx development` | Opens or switches to the named context |
 | `kshift ctx --source /path/to/config.yaml development` | Selects a named context from a specific source file |
 | `kshift ctx --source /path/to/config.yaml` | Selects the `current-context` from a discovered source file |
