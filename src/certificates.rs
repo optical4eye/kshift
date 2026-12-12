@@ -14,6 +14,7 @@ const MAX_CERTIFICATE_FILE_BYTES: u64 = 1024 * 1024;
 pub(crate) enum Status {
     #[default]
     NotConfigured,
+    UnsupportedExec,
     Unknown,
     NotYetValid,
     Valid(u64),
@@ -65,13 +66,13 @@ pub(crate) fn inspect(
 
 pub(crate) fn inspect_oidc_exec(command: Option<&str>, args: &[String], now: i64) -> Status {
     let [plugin, operation, flags @ ..] = args else {
-        return Status::Unknown;
+        return Status::UnsupportedExec;
     };
     if command.and_then(|command| Path::new(command).file_name()) != Some("kubectl".as_ref())
         || plugin != "oidc-login"
         || operation != "get-token"
     {
-        return Status::Unknown;
+        return Status::UnsupportedExec;
     }
     let mut args = flags.iter().map(String::as_str);
     let mut bundle: Option<Status> = None;

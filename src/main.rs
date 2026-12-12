@@ -18,6 +18,8 @@ struct Cli {
 enum Command {
     /// List contexts from the original kubeconfig files.
     List,
+    /// Check settings, context dependencies and certificates offline.
+    Doctor,
     /// Print the context and namespace of the active kshift session.
     Current {
         /// Print the path to the active session's temporary kubeconfig.
@@ -134,6 +136,7 @@ fn main() -> ExitCode {
         source: None,
     });
     let result = match command {
+        Command::Doctor => kshift::doctor(&mut io::stdout().lock()),
         Command::List => {
             kshift::list_contexts(&mut io::stdout().lock()).map(|()| ExitCode::SUCCESS)
         }

@@ -302,21 +302,22 @@ impl Sources {
     }
 
     pub(crate) fn select(&self, id: &ContextId) -> io::Result<Kubeconfig> {
-        let resolved = self.resolve(id)?;
+        self.resolve(id)?.isolated_config(id)
+    }
+}
+
+impl ResolvedContext<'_> {
+    pub(crate) fn isolated_config(&self, id: &ContextId) -> io::Result<Kubeconfig> {
         let mut config = Kubeconfig {
             api_version: Some("v1".into()),
             kind: Some("Config".into()),
             current_context: Some(id.name.clone()),
-            contexts: vec![resolved.context.clone()],
-            clusters: vec![resolved.cluster.clone()],
-            auth_infos: resolved.user.into_iter().cloned().collect(),
+            contexts: vec![self.context.clone()],
+            clusters: vec![self.cluster.clone()],
+            auth_infos: self.user.into_iter().cloned().collect(),
             ..Kubeconfig::default()
         };
-        resolve_paths(
-            &mut config,
-            &absolute(&id.source)?,
-            resolved.empty_client_key,
-        )?;
+        resolve_paths(&mut config, &absolute(&id.source)?, self.empty_client_key)?;
         Ok(config)
     }
 }
@@ -801,7 +802,7 @@ mod tests {
                 "other-plugin",
                 "v1",
                 vec![format!("--certificate-authority-data={data}")],
-                Status::Unknown,
+                Status::UnsupportedExec,
             ),
         ] {
             let mut args = vec!["oidc-login".to_owned(), "get-token".to_owned()];
